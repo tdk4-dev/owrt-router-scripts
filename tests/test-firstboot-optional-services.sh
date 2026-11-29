@@ -103,6 +103,22 @@ printf '%s' "$tailscale_failure" | grep 'tailscale up failed' >/dev/null
 [ -z "$(find "$FIRSTBOOT_RUNTIME_DIR" -type f -name 'firstboot-tailscale-up.*' -print)" ]
 ! grep -R 'tskey-secret-fail' "$FIRSTBOOT_RUNTIME_DIR" >/dev/null 2>&1
 
+# Blank or whitespace-only SSH input in a reopened session preserves keys.
+mkdir "$TMP_ROOT/dropbear"
+printf '%s\n' fixture-key > "$TMP_ROOT/dropbear/authorized_keys"
+sed -e "s|/usr/libexec/premier-router/setup-access.sh|$ACCESS|" \
+  -e "s|/etc/dropbear|$TMP_ROOT/dropbear|g" \
+  -e 's|/etc/init.d/dropbear|true|g' \
+  -e "s|/tmp/firstboot-passwd.log|$TMP_ROOT/passwd.log|" \
+  "$FIRSTBOOT" > "$TMP_ROOT/account"
+(
+  FIRSTBOOT_SETUP_LIB_ONLY=1 . "$TMP_ROOT/account"
+  passwd() { cat >/dev/null; }
+  REOPENING=true
+  configure_account root fixture-password fixture-password "$(printf ' \t\n  ')"
+)
+grep -Fxq fixture-key "$TMP_ROOT/dropbear/authorized_keys"
+
 grep -F 'FIRSTBOOT_SETUP_LIB_ONLY' "$FIRSTBOOT" >/dev/null
 grep -F 'BackendState=Running with a Tailscale IPv4 address' "$FIRSTBOOT" >/dev/null
 grep -F 'firstboot-tailscale-up.$$' "$FIRSTBOOT" >/dev/null

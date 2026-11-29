@@ -319,7 +319,7 @@ configure_account() {
     fail "Could not set root password." "200 OK" "error.passwordWrite"
 
   mkdir -p /etc/dropbear
-  if [ "$REOPENING" = false ] || [ -n "$keys" ]; then
+  if [ "$REOPENING" = false ] || printf '%s\n' "$keys" | grep -q '[^[:space:]]'; then
     printf '%s\n' "$keys" | awk 'NF { print }' > /etc/dropbear/authorized_keys &&
       chmod 600 /etc/dropbear/authorized_keys || fail "Could not save SSH keys." "200 OK" "error.keysWrite"
   fi
