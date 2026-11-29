@@ -44,12 +44,11 @@ fail() {
 }
 
 ok_status() {
+  local complete=false initial_available=false
+  [ -f "$COMPLETE_FILE" ] && [ ! -L "$COMPLETE_FILE" ] && complete=true
+  setup_initial_open && initial_available=true
   header_json "200 OK"
-  if setup_initial_open; then
-    printf '{"ok":true,"complete":false}\n'
-  else
-    printf '{"ok":true,"complete":true}\n'
-  fi
+  printf '{"ok":true,"complete":%s,"initial_available":%s}\n' "$complete" "$initial_available"
 }
 
 read_body() {

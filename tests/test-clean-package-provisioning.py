@@ -111,13 +111,21 @@ p.write_text('\\n'.join(lines)+'\\n')
         self.assertFalse((state / 'complete').exists())
         self.assertTrue((state / 'package-install').is_file())
         self.assertEqual((state / 'package-install').stat().st_mode & 0o777, 0o600)
+        access_path = '/usr/libexec/premier-router/setup-access.sh'
+        access = self.root / 'setup-access.sh'
+        access.write_text((ROOT / f'image-overlay{access_path}').read_text().replace(
+            'SETUP_STATE_DIR=/etc/firstboot-wizard', f'SETUP_STATE_DIR="{state}"'))
         cgi = (ROOT / 'image-overlay/www/cgi-bin/firstboot-setup').read_text().replace(
-            'STATE_DIR="/etc/firstboot-wizard"', 'STATE_DIR="' + str(state) + '"')
+            access_path, str(access))
         p.write_text(cgi)
-        r = subprocess.run(['sh', str(p)], env=dict(self.env, QUERY_STRING='action=apply', CONTENT_LENGTH='0'),
-                           capture_output=True, text=True)
-        self.assertIn('authenticated LuCI', r.stdout)
-        self.assertIn('"ok":false', r.stdout)
+        r = subprocess.run(['sh', str(p)], env=dict(self.env, QUERY_STRING='action=apply',
+                           REQUEST_METHOD='POST', CONTENT_LENGTH='0'), capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('403 Forbidden', r.stdout)
+        self.assertIn('"error":"error.setupClosed"', r.stdout)
+        r = subprocess.run(['sh', str(p)], env=dict(self.env, QUERY_STRING='action=status'),
+                           capture_output=True, text=True, check=True)
+        self.assertIn('"complete":false,"initial_available":false', r.stdout)
         (state / 'complete').write_text('existing completion')
         p.write_text(preinst); subprocess.run(['sh', str(p)], check=True)
         self.assertEqual((state / 'complete').read_text(), 'existing completion')

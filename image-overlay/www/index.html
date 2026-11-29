@@ -7,7 +7,7 @@
       fetch('/cgi-bin/firstboot-setup?action=status', { cache: 'no-store' })
         .then(function(res) { return res.json(); })
         .then(function(data) {
-          window.location.replace(data.complete ? '/cgi-bin/luci/' : '/setup/');
+          window.location.replace(data.initial_available ? '/setup/' : '/cgi-bin/luci/');
         })
         .catch(function() {
           window.location.replace('/setup/');

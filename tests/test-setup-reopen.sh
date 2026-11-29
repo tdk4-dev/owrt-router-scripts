@@ -66,12 +66,12 @@ issue() {
 request POST apply
 assert_status '403 Forbidden'
 request GET status
-response_json | jq -e '.complete == true' >/dev/null
+response_json | jq -e '(.complete | not) and (.initial_available | not)' >/dev/null
 [ ! -e "$TMP_ROOT/state/mutations" ]
 
 : > "$TMP_ROOT/state/factory-initial"
 request GET status
-response_json | jq -e '.complete == false' >/dev/null
+response_json | jq -e '(.complete | not) and .initial_available' >/dev/null
 request GET bootstrap
 response_json | jq -e '.ok and (.data.reopened | not)' >/dev/null
 request GET apply
