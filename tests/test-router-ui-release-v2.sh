@@ -63,6 +63,13 @@ OUT_ROOT="$TMP_ROOT/stage-root" IPK_DIR="$TMP_ROOT/ipk-a" \
   RELEASE_DIR="$TMP_ROOT/release" SOURCE_COMMIT="$SOURCE_COMMIT" SOURCE_DIRTY=false \
   SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" USIGN_BIN="$USIGN_BIN" \
   "$ROOT_DIR/scripts/stage-router-release.sh" >/dev/null
+if [ "$APP_VERSION" = 0.7.12 ]; then
+  jq -e '
+    .app_version == "0.7.12" and .package_version == "0.7.12-1" and .images == [] and
+    .supported_targets == ["x86/64"] and .supported_openwrt == {min:"24.10.5",max:"24.10.5"} and
+    .transitions == [{source_version:"0.7.11",source_protocol:2,mode:"package-v2"}]
+  ' "$TMP_ROOT/release/router-release-manifest.json" >/dev/null
+else
 jq -e '
   .app_version == "0.7.11" and .package_version == "0.7.11-1" and
   any(.transitions[]; .source_version == "0.7.11-rc.5" and
@@ -79,6 +86,7 @@ jq -e '
   (any(.transitions[]; .source_version == "0.7.11-rc.4" and
     .source_protocol == 2) | not)
 ' "$TMP_ROOT/release/router-release-manifest.json" >/dev/null
+fi
 
 # The disposable stable fixture must remain bounded and must not inherit a
 # caller's strict production staging policy.
@@ -313,11 +321,17 @@ MANIFEST="$TMP_ROOT/release/router-release-manifest.json"
 SIGNATURE="$TMP_ROOT/release/router-release-manifest.json.sig"
 OPENWRT_RELEASE="$TMP_ROOT/openwrt_release"
 printf "DISTRIB_RELEASE='24.10.5'\nDISTRIB_TARGET='x86/64'\n" > "$OPENWRT_RELEASE"
+source_version=0.7.10
+source_protocol=1
+if [ "$APP_VERSION" = 0.7.12 ]; then
+  source_version=0.7.11
+  source_protocol=2
+fi
 validate_manifest() {
   PREMIER_ROUTER_HOST_TEST=1 PR_OPENWRT_RELEASE_FILE="$OPENWRT_RELEASE" \
-    sh -c '. "$1"; pr_manifest_validate "$2" "$3" 0.7.10 1 "$4"' sh \
+    sh -c '. "$1"; pr_manifest_validate "$2" "$3" "$5" "$6" "$4"' sh \
     "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/update-lib.sh" "$1" \
-    "$KEY_ID" "$($USIGN_BIN -F -p "$PUBLIC")"
+    "$KEY_ID" "$($USIGN_BIN -F -p "$PUBLIC")" "$source_version" "$source_protocol"
 }
 reject_filter() {
   name="$1"
@@ -340,7 +354,7 @@ reject_filter duplicate-package '.packages[1]=.packages[0]'
 reject_filter unsafe-filename '.packages[0].filename="../evil.ipk"'
 reject_filter absolute-filename '.packages[0].filename="/tmp/evil.ipk"'
 reject_filter architecture '.packages[0].architecture="mips"'
-reject_filter unsupported-source '.transitions |= map(select(.source_version != "0.7.10"))'
+reject_filter unsupported-source '.transitions=[]'
 reject_filter target-mismatch '.supported_targets=["mediatek/filogic"]'
 
 "$USIGN_BIN" -q -V -p "$PUBLIC" -m "$MANIFEST" -x "$SIGNATURE"

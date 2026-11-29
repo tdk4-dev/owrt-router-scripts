@@ -51,18 +51,16 @@ pr_select_active_public_key || exit 1
   printf 'luci-vpn-ui/VERSION is empty\n' >&2
   exit 1
 }
-[ "${APP_VERSION%%-rc.*}" = "0.7.11" ] || {
-  printf '0.7.11 bridge package build refuses app version %s\n' "$APP_VERSION" >&2
-  exit 1
-}
-printf '%s' "$APP_VERSION" | grep -Eq '^0\.7\.11(-rc\.[0-9]+)?$' || {
-  printf '0.7.11 bridge package build refuses malformed app version %s\n' "$APP_VERSION" >&2
-  exit 1
-}
-printf '%s' "$PKG_VERSION" | grep -Eq '^0\.7\.11(~rc[0-9]+)?-[0-9]+$' || {
-  printf '0.7.11 bridge package build refuses malformed package version %s\n' "$PKG_VERSION" >&2
-  exit 1
-}
+case "$APP_VERSION:$PKG_VERSION" in
+  0.7.12:0.7.12-1) ;;
+  *)
+    printf '%s' "$APP_VERSION:$PKG_VERSION" |
+      grep -Eq '^0\.7\.11(-rc\.[0-9]+)?:0\.7\.11(~rc[0-9]+)?-[0-9]+$' || {
+      printf 'Unsupported package build identity: %s / %s\n' "$APP_VERSION" "$PKG_VERSION" >&2
+      exit 1
+    }
+    ;;
+esac
 case "$SOURCE_DIRTY" in true|false) ;; *)
   printf 'SOURCE_DIRTY must be true or false\n' >&2
   exit 1

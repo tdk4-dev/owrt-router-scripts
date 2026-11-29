@@ -19,7 +19,10 @@ export ROUTER_UI_RELEASE_ROOT
 . "$ROOT_DIR/scripts/release-key-lib.sh"
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-[ "${APP_VERSION%%-rc.*}" = 0.7.11 ] || fail "installed package-set staging is scoped to 0.7.11"
+case "$APP_VERSION:$PKG_VERSION" in
+  0.7.12:0.7.12-1|0.7.11:0.7.11-*|0.7.11-rc.*:0.7.11~rc*-*) ;;
+  *) fail "unsupported Router UI release identity: $APP_VERSION / $PKG_VERSION" ;;
+esac
 if [ -n "$(git -C "$ROOT_DIR" status --short)" ]; then actual_source_dirty=true; else actual_source_dirty=false; fi
 if [ "$STRICT_RELEASE" = 1 ] && [ -n "$SOURCE_DIRTY" ] && [ "$SOURCE_DIRTY" != "$actual_source_dirty" ]; then
   fail "SOURCE_DIRTY disagrees with the checkout state"

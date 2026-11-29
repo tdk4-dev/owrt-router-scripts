@@ -16,8 +16,10 @@ VERSION="$(sed -n '1p' "$ROOT_DIR/luci-vpn-ui/VERSION")"
 PACKAGE_VERSION="$(sed -n '1p' "$ROOT_DIR/luci-vpn-ui/PACKAGE_VERSION")"
 INSTALLED_VERSION="$(sed -n '1p' "$ROOT_DIR/luci-vpn-ui/files/usr/share/vpn-ui/version")"
 
-[ "$VERSION" = "0.7.11" ]
-[ "$PACKAGE_VERSION" = "0.7.11-1" ]
+case "$VERSION:$PACKAGE_VERSION" in
+  0.7.11:0.7.11-1|0.7.12:0.7.12-1) ;;
+  *) exit 1 ;;
+esac
 [ "$INSTALLED_VERSION" = "$VERSION" ]
 
 . "$UPDATE_LIB"
@@ -32,6 +34,8 @@ pr_package_version_matches_app 0.7.11-rc.18 0.7.11~rc18-1
 pr_version_newer 0.7.11 0.7.11-rc.18
 pr_version_newer 0.7.11 0.7.10
 ! pr_version_newer 0.7.11 0.7.11
+pr_version_newer 0.7.12 0.7.11
+pr_package_version_matches_app 0.7.12 0.7.12-1
 pr_version_newer 0.7.11 0.7.11-rc.16
 pr_version_newer 0.7.11-rc.16 0.7.11-rc.15
 pr_version_newer 0.7.11-rc.16 0.7.11-rc.6
@@ -133,8 +137,7 @@ grep -q '"encryption": "none"\$flow_json' "$HELPER"
 ! grep -q '"port": "8080"' "$HELPER"
 ! grep -q '"protocol": \["bittorrent"\]' "$HELPER"
 grep -q 'apply_adopted_rules' "$HELPER"
-grep -q 'active_proxy_probe_ms' "$HELPER"
-grep -q 'tcp %s\\n' "$HELPER"
+grep -q 'probe_profile_https' "$HELPER"
 grep -q 'direct_domain_rule_json=""' "$HELPER"
 grep -q '\[ -n "$direct_domain_json" \]' "$HELPER"
 grep -q 'XRAY_ACCESS_LOG_MAX_BYTES=1048576' "$HELPER"
@@ -181,7 +184,8 @@ count="$(grep -c 'ui.addNotification' "$VIEW")"
   exit 1
 }
 grep -q 'clearNotifications' "$VIEW"
-grep -q "ping.indexOf('tcp ') == 0" "$VIEW"
+grep -Fq "_('HTTPS latency')" "$VIEW"
+grep -Fq "_('Unavailable')" "$VIEW"
 
 grep -q 'vless://\*|https://\*' "$SETUP_CGI"
 grep -q 'vpn-ui subscription-add' "$SETUP_CGI"

@@ -1,3 +1,22 @@
+# Router UI 0.7.12
+
+Application \`0.7.12\`, opkg package version \`0.7.12-1\`.
+
+- All VPN profile rows use the same cold HTTPS latency measurement through the
+  profile. The panel reports unavailable and timed-out checks explicitly.
+- Probes run in an isolated Xray process while the active VPN continues
+  forwarding traffic. Automatic failover retains its existing policy.
+
+## Update and recovery
+
+The package update targets existing Router UI \`0.7.11-1\` installations on
+OpenWrt 24.10.5 x86/64. Use **System > Update** to check, install and reboot,
+then verify the committed transaction. Use the transaction's generated
+rollback script to restore the exact packages and configuration if needed.
+Allow the updater's storage and dependency checks to complete before applying.
+
+---
+
 # Router UI 0.7.11
 
 Package-first transition for existing OpenWrt installations. Application
