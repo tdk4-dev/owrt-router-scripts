@@ -6,6 +6,7 @@
 
 var helper = '/usr/sbin/vpn-ui';
 var readonlyHelper = '/usr/sbin/vpn-ui-readonly';
+var statusSchemaVersion = 1;
 var isReadonlyView = !L.hasViewPermission() || null;
 var css = '\
 .router-update .update-hero { display:flex; justify-content:space-between; align-items:flex-start; gap:1rem; flex-wrap:wrap; margin-bottom:1.25rem; }\
@@ -45,7 +46,12 @@ function parseResponse(res) {
 return view.extend({
 	callHelper: function(args) {
 		var command = args && args[0];
-		return fs.exec(command === 'update-status' || command === 'update-job-status' ? readonlyHelper : helper, args).then(parseResponse);
+		return fs.exec(command === 'update-status' || command === 'update-job-status' ? readonlyHelper : helper, args)
+			.then(parseResponse).then(function(data) {
+				if (command === 'update-status' && data.status_schema_version !== statusSchemaVersion)
+					throw new Error(_('The update status version is unsupported.'));
+				return data;
+			});
 	},
 
 	load: function() {
@@ -75,6 +81,7 @@ return view.extend({
 					}
 					if (job.status === 'failed') {
 						var error = new Error(job.message || _('The update task failed safely.'));
+						error.code = job.error_code || '';
 						error.updateJobFailed = true;
 						reject(error);
 						return;
@@ -147,6 +154,8 @@ return view.extend({
 					message = err.updateJobFailed
 						? _('Update failed safely: %s').format(message)
 						: _('Update result could not be confirmed. Reload this page to check the status before trying another installation: %s').format(message);
+				if (err.updateJobFailed && err.code)
+					message = '%s (%s)'.format(message, err.code);
 				ui.addNotification(null, E('p', {}, message));
 			});
 	},
@@ -181,6 +190,33 @@ return view.extend({
 		var checkedNote = data.checked_at
 			? _('Last checked: %s').format(data.checked_at.replace('T', ' ').replace('Z', ' UTC'))
 			: _('Not checked yet');
+
+		var releaseLabels = {
+			unchecked: _('Not checked yet'),
+			offline: _('Release server unavailable'),
+			incompatible: _('No compatible release'),
+			ahead: _('Installed version is newer'),
+			invalid_metadata: _('Release metadata verification failed'),
+			available: _('Update available'),
+			current: _('Up to date')
+		};
+		var activityLabels = {
+			checking: _('Checking for updates'),
+			downloading: _('Downloading update'),
+			verifying: _('Verifying update'),
+			applying: _('Applying update'),
+			validating: _('Validating installation'),
+			rolling_back: _('Restoring the previous version'),
+			failed: _('Update failed'),
+			pending_reboot: _('Waiting for reboot validation'),
+			success: _('Update installed')
+		};
+		var failureLabels = {
+			insufficient_persistent: _('Insufficient persistent storage'),
+			insufficient_tmp: _('Insufficient temporary storage')
+		};
+		var statusLabel = failureLabels[job.error_class] || activityLabels[job.activity] ||
+			releaseLabels[data.release_state] || _('Not checked yet');
 
 		return [
 			E('div', { 'class': 'update-hero' }, [
@@ -234,16 +270,12 @@ return view.extend({
 				E('div', { 'class': 'update-card' }, [
 					E('span', { 'class': 'update-card-label' }, _('Latest release')),
 					E('span', { 'class': 'update-card-value' }, data.latest || '-'),
-					E('span', { 'class': 'update-card-note' }, data.released_at || checkedNote)
+					E('span', { 'class': 'update-card-note' }, checkedNote)
 				]),
 				E('div', { 'class': 'update-card' }, [
 					E('span', { 'class': 'update-card-label' }, _('Status')),
-					E('span', { 'class': 'update-card-value' }, data.available
-						? _('Update available')
-						: (currentIsCandidate ? _('Release candidate') : _('Up to date'))),
-					E('span', { 'class': 'update-card-note' }, currentIsCandidate && !data.available
-						? _('No newer stable release is published yet.')
-						: checkedNote)
+					E('span', { 'class': 'update-card-value' }, statusLabel),
+					E('span', { 'class': 'update-card-note' }, checkedNote)
 				])
 			]),
 			E('div', { 'class': 'cbi-section' }, [
@@ -266,10 +298,6 @@ return view.extend({
 						E('span', {}, _('Schedule: %s. The same backup, validation, and rollback protections are used.').format(data.auto_schedule || _('Sunday 04:17')))
 					])
 				])
-			]),
-			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, _('What’s new in %s').format(data.latest || _('the latest release'))),
-				E('pre', { 'class': 'update-notes' }, data.changelog || _('Check for updates to download the latest changelog.'))
 			])
 		];
 	},
