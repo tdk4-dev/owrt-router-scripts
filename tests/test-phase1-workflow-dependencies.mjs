@@ -95,7 +95,7 @@ for (const [source, label] of [[candidate, 'prepare'], [release, 'verify']]) {
 	assert.match(source, /contents: read/);
 	assert.doesNotMatch(source, /contents: write|gh release|publish-vpn-panel-release\.sh|git tag|git push/);
 	assert.doesNotMatch(source, /build-openwrt-custom-image|stage-factory|build-synthetic-next|validate-rc15|router-ui-vm-gate|REQUIRE_IMAGES: ['"]1['"]/);
-	assert.match(source, /0\.7\.11-rc\.24:0\.7\.11~rc24-1:candidate\|0\.7\.11:0\.7\.11-1:stable/);
+	assert.match(source, /0\.7\.11-rc\.24:0\.7\.11~rc24-1:candidate\|0\.7\.11:0\.7\.11-1:stable\|0\.7\.12:0\.7\.12-1:stable/);
 	assert.match(source, /verify-router-ui-package-candidate\.py artifacts/);
 	assert.match(source, /--source-sha "\$SOURCE_SHA" --source-tree "\$SOURCE_TREE"/);
 	assertDangerousJobsGated(source, label);
@@ -132,7 +132,7 @@ assert.match(release, /python3 -I - <<'PY'/);
 assert.match(release, /build_inputs_sha256\[\$side\] == \$digest/);
 assert.match(release, /\.run_attempt == \(\$run\[0\]\.run_attempt \| tostring\)/);
 assert.doesNotMatch(release, /ROUTER_UI_USIGN_SECRET_KEY|environment: router-ui-production-signing|build-openwrt-ipks|sign-opkg-feed|stage-router-release/);
-assert.match(publisher, /0\.7\.11-rc\.24\|0\.7\.11\)/);
+assert.match(publisher, /0\.7\.11-rc\.24\|0\.7\.11\|0\.7\.12\)/);
 assert.match(publisher, /verify-router-ui-package-candidate\.py" artifacts/);
 assert.match(publisher, /--source-sha "\$TAG_COMMIT" --source-tree/);
 assert.match(publisher, /validate_release "\$RELEASE_DIR"/);
@@ -163,10 +163,12 @@ const checkGate = (overrides, success) => {
 };
 checkGate({}, true);
 checkGate({APP_VERSION: '0.7.11', PACKAGE_VERSION: '0.7.11-1', RELEASE_CHANNEL: 'stable'}, true);
+checkGate({APP_VERSION: '0.7.12', PACKAGE_VERSION: '0.7.12-1', RELEASE_CHANNEL: 'stable'}, true);
 for (const overrides of [
 	{CUSTODY_CONFIRMED: 'false'}, {CUSTODY_RECORD_SHA256: ''}, {CUSTODY_RECORD_SHA256: 'b'.repeat(63)},
 	{CUSTODY_RECORD_SHA256: 'g'.repeat(64)}, {WORKFLOW_SHA: 'c'.repeat(40)}, {SOURCE_SHA: 'main'},
 	{APP_VERSION: '0.7.11-rc.15', PACKAGE_VERSION: '0.7.11~rc15-1'},
-	{APP_VERSION: '0.7.11'}, {RELEASE_CHANNEL: 'stable'}
+	{APP_VERSION: '0.7.11'}, {RELEASE_CHANNEL: 'stable'},
+	{APP_VERSION: '0.7.12', PACKAGE_VERSION: '0.7.11-1', RELEASE_CHANNEL: 'stable'}
 ]) checkGate(overrides, false);
 console.log('Exact-SHA preflight, custody-gated package preparation, retained verification and historical separation passed');
