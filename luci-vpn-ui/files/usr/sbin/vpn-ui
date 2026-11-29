@@ -254,6 +254,36 @@ router_metadata_json_members() {
   printf ',"sealed":%s' "$([ "$sealed" = "1" ] && printf true || printf false)"
 }
 
+support_version() {
+  local version="$1"
+  if [ "${#version}" -le 64 ] &&
+    printf '%s\n' "$version" | grep -Eq '^[0-9]+(\.[0-9]+){1,3}([-~][a-zA-Z0-9.]+)?$'; then
+    printf '%s' "$version"
+  else
+    printf unknown
+  fi
+}
+
+# Support exports use an explicit projection, independent of router metadata.
+support_diagnostics_json() {
+  local version openwrt storage xray dns adguard tailscale
+  version="$(support_version "$(sed -n '1p' "$VERSION_FILE" 2>/dev/null)")"
+  openwrt="$(support_version "$(sed -n "s/^DISTRIB_RELEASE='\\([^']*\\)'$/\\1/p" "${ROOT_PREFIX}/etc/openwrt_release" 2>/dev/null)")"
+  storage="$(df -Pk "${ROOT_PREFIX}/overlay" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ {print int($4/1024)}')"
+  xray=stopped
+  dns=stopped
+  adguard=stopped
+  tailscale=stopped
+  pidof xray >/dev/null 2>&1 && xray=running
+  pidof dnsmasq >/dev/null 2>&1 && dns=running
+  pidof AdGuardHome >/dev/null 2>&1 && adguard=running
+  pidof tailscaled >/dev/null 2>&1 && tailscale=running
+  printf '{"ok":true,"schema_version":1,"diagnostics":{"router_ui_version":'; json_string "$version"
+  printf ',"openwrt_version":'; json_string "$openwrt"
+  printf ',"storage_free_mib":%s,"xray_state":"%s","dns_service_state":"%s","adguard_state":"%s","tailscale_state":"%s"}}\n' \
+    "${storage:-null}" "$xray" "$dns" "$adguard" "$tailscale"
+}
+
 cmd_router_metadata() {
   printf '{"ok":true,'
   router_metadata_json_members
@@ -4892,6 +4922,10 @@ case "${1:-status}" in
     ;;
   tailscale-stop)
     cmd_tailscale_stop
+    ;;
+  support-diagnostics)
+    [ "$#" -eq 1 ] || die_json "support-diagnostics takes no arguments"
+    support_diagnostics_json
     ;;
   setup-reopen)
     [ "$#" -eq 1 ] || die_json "setup-reopen takes no arguments"

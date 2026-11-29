@@ -16,7 +16,7 @@ deny() {
 }
 
 case "${1:-status}" in
-  status|vpn-summary|tailscale-status|update-status|adoption-preview)
+  status|vpn-summary|tailscale-status|update-status|adoption-preview|support-diagnostics)
     [ "$#" -eq 1 ] || deny "${1:-unknown}"
     exec "$HELPER" "$@"
     ;;

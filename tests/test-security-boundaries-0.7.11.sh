@@ -33,7 +33,7 @@ sed -i.bak "s|HELPER=\"/usr/sbin/vpn-ui\"|HELPER=\"$TMP_ROOT/vpn-ui\"|" \
   "$TMP_ROOT/vpn-ui-readonly"
 rm -f "$TMP_ROOT/vpn-ui-readonly.bak"
 
-for command in status vpn-summary tailscale-status update-status adoption-preview; do
+for command in status vpn-summary tailscale-status update-status adoption-preview support-diagnostics; do
   sh "$TMP_ROOT/vpn-ui-readonly" "$command" |
     grep -Fq '"ok":true'
 done
@@ -42,7 +42,7 @@ sh "$TMP_ROOT/vpn-ui-readonly" tailscale-ping 100.64.0.1 |
 sh "$TMP_ROOT/vpn-ui-readonly" update-job-status \
   aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa check |
   grep -Fq '"ok":true'
-[ "$(wc -l < "$TMP_ROOT/invocations" | tr -d ' ')" = 7 ]
+[ "$(wc -l < "$TMP_ROOT/invocations" | tr -d ' ')" = 8 ]
 
 before="$(wc -l < "$TMP_ROOT/invocations" | tr -d ' ')"
 sh "$TMP_ROOT/vpn-ui-readonly" update-job-status malformed check | grep -Fq '"ok":false'
