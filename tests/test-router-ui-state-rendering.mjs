@@ -271,11 +271,11 @@ for (const permission of [true, false]) {
 	const { page } = makePage('update', permission, async (command, args) => {
 		calls.push({ command, args });
 		assert.deepEqual(acl[permission ? 'write' : 'read'].file[command], ['exec']);
-		return { stdout: JSON.stringify({ ok: true, current: '0.7.11-rc.15' }) };
+		return { stdout: JSON.stringify({ ok: true, status_schema_version: 1, current: '0.7.11-rc.15' }) };
 	});
 	const data = {
 		current: '0.7.11-rc.15', current_channel: 'candidate', latest: '0.7.11',
-		available: true, auto_update: false, job: {}, checked_at: '2026-08-13T09:00:00Z'
+		status_schema_version: 1, available: true, release_state: 'available', auto_update: false, job: {}, checked_at: '2026-08-13T09:00:00Z'
 	};
 	const rendered = controls(page.renderBody(data));
 	for (const id of ['update-check', 'update-apply', 'update-auto'])

@@ -37,7 +37,7 @@ function makePage(responder) {
 		{ exec: async (command, args) => {
 			calls.push({ command, args });
 			const response = await responder(command, args, calls);
-			if (args[0] === 'update-status' && response.ok && !response.status_schema_version)
+			if (args[0] === 'update-status' && response.ok && response.status_schema_version === undefined)
 				response.status_schema_version = 1;
 			return { stdout: JSON.stringify(response) };
 		} },

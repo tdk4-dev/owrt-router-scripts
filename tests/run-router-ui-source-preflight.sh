@@ -246,6 +246,9 @@ run_test transparent-init-migration sh tests/test-transparent-init-migration.sh 
 run_test xray-transparent-init sh tests/test-xray-transparent-init.sh || finish 1
 run_test xray-mutation-callpaths sh tests/test-xray-mutation-callpaths.sh || finish 1
 run_test security-acl-boundaries sh tests/test-security-boundaries-0.7.11.sh || finish 1
+run_test setup-reopen-boundary sh tests/test-setup-reopen.sh || finish 1
+run_test failover-dataplane-contract sh tests/test-automated-failover-data-plane.sh || finish 1
+run_test updater-status-schema sh tests/test-update-status-schema.sh || finish 1
 run_test async-success-contracts sh tests/test-async-success-contracts.sh || finish 1
 run_test updater-identity-contracts sh tests/test-vpn-hotfixes.sh || finish 1
 run_test updater-source-transactions sh tests/test-updater-source-contracts.sh || finish 1
