@@ -29,7 +29,8 @@ return baseclass.extend({
 			_('Server endpoint'), data.endpoint || '-',
 			_('Server IP'), data.ip || '-',
 			_('Direct domain rules'), String(data.direct_domain_rules || 0),
-			_('Selected server ping'), data.ping || _('Not tested')
+			_('Selected server HTTPS latency'), /^[0-9]+ ms$/.test(data.ping || '') ? data.ping :
+				data.ping === 'timeout' ? _('Timed out') : data.ping === 'unavailable' ? _('Unavailable') : _('Not tested')
 		];
 		var table = E('table', { 'class': 'table' });
 
