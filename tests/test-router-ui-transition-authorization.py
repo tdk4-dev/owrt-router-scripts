@@ -25,12 +25,11 @@ class TransitionAuthorization(unittest.TestCase):
     def setUpClass(cls):
         cls.producer = block(
             ROOT / "scripts/stage-router-release.sh",
-            r'^if \[ "\$RELEASE_CHANNEL" = candidate \] &&\n.*?'
-            r'^  "\$ROOT_DIR/release/transition-matrix.json"\)"$',
+            r'^SUPPORTED_OPENWRT=.*?^fi$',
         )
         cls.validator = block(
             ROOT / "scripts/validate-staged-release.sh",
-            r'^if \[ "\$RELEASE_CHANNEL" = stable \]; then\n.*?^fi$',
+            r'^if \[ "\$APP_VERSION" = 0\.7\.12 \]; then\n  jq -e .*?^fi$',
         )
 
     def setUp(self):
@@ -106,6 +105,26 @@ class TransitionAuthorization(unittest.TestCase):
                                                 "source_protocol": 2, "mode": "package-v2-rc"})
                 self.manifest.write_text(json.dumps(document))
                 self.validate(env, expected=1)
+
+    def test_patch_authorizes_only_published_0_7_11_with_protocol_2(self):
+        env = dict(self.identity("stable"), APP_VERSION="0.7.12", PKG_VERSION="0.7.12-1",
+                   IMAGES_JSON="[]")
+        document = json.loads(self.run_shell(
+            self.producer + '\n' +
+            'jq -n --argjson supported_openwrt "$SUPPORTED_OPENWRT" '
+            '--argjson supported_targets "$SUPPORTED_TARGETS" '
+            '--argjson transitions "$TRANSITIONS_JSON" '
+            '\'{channel:"stable",images:[], $supported_openwrt,$supported_targets,$transitions}\'', env))
+        self.manifest.write_text(json.dumps(document))
+        self.validate(env)
+        transition = '. "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/update-lib.sh"\n'
+        transition += 'pr_transition_supported "$MANIFEST" "$SOURCE" "$PROTOCOL"'
+        self.run_shell(transition, dict(env, SOURCE="0.7.11", PROTOCOL="2"))
+        for source, protocol in (("0.7.11", "1"), ("0.7.10", "1"), ("0.7.11-rc.24", "2")):
+            self.run_shell(transition, dict(env, SOURCE=source, PROTOCOL=protocol), expected=1)
+        document["transitions"][0]["source_protocol"] = 1
+        self.manifest.write_text(json.dumps(document))
+        self.validate(env, expected=1)
 
     def test_rc22_hardware_source_requires_protocol2(self):
         runtime = '. "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/update-lib.sh"\n'
