@@ -4,11 +4,13 @@ umask 077
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 FIRSTBOOT="$ROOT_DIR/image-overlay/www/cgi-bin/firstboot-setup"
+ACCESS="$ROOT_DIR/image-overlay/usr/libexec/premier-router/setup-access.sh"
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/router-ui-firstboot-optional.XXXXXX")"
 cleanup() { rm -rf "$TMP_ROOT"; }
 trap cleanup EXIT INT TERM
 
-FIRSTBOOT_SETUP_LIB_ONLY=1 . "$FIRSTBOOT"
+sed "s|/usr/libexec/premier-router/setup-access.sh|$ACCESS|" "$FIRSTBOOT" > "$TMP_ROOT/firstboot-setup"
+FIRSTBOOT_SETUP_LIB_ONLY=1 . "$TMP_ROOT/firstboot-setup"
 
 # The RD23/package path has no AdGuardHome binary or service. Skipping it must
 # be a true no-op and the complete apply path must still finish.
@@ -17,12 +19,12 @@ adguard_available() { : > "$ADGUARD_PROBE"; return 1; }
 configure_adguard false root secret-password ''
 [ ! -e "$ADGUARD_PROBE" ]
 
-STATE_DIR="$TMP_ROOT/state"
-COMPLETE_FILE="$STATE_DIR/complete"
-APPLY_LOCK="$STATE_DIR/apply.lock"
-PAYLOAD="$TMP_ROOT/payload.json"
-FILTERS_FILE="$TMP_ROOT/filters"
-CONTENT_LENGTH=0
+SETUP_STATE_DIR="$TMP_ROOT/state"
+COMPLETE_FILE="$SETUP_STATE_DIR/complete"
+SETUP_REOPEN_DIR="$TMP_ROOT/reopen"
+mkdir "$SETUP_STATE_DIR"
+: > "$SETUP_STATE_DIR/factory-initial"
+read_body() { :; }
 json_get() {
   case "$1" in
     '@.account.login') printf '%s\n' root ;;
@@ -55,7 +57,7 @@ printf '%s' "$adguard_failure" | grep 'selected but is not installed' >/dev/null
 # Tailscale logs are unique, live only in the declared runtime directory, and
 # are removed before both success and failure return. Registration additionally
 # requires BackendState=Running and a non-empty IPv4 address.
-FIRSTBOOT_SETUP_LIB_ONLY=1 . "$FIRSTBOOT"
+FIRSTBOOT_SETUP_LIB_ONLY=1 . "$TMP_ROOT/firstboot-setup"
 FIRSTBOOT_RUNTIME_DIR="$TMP_ROOT/runtime"
 mkdir -p "$FIRSTBOOT_RUNTIME_DIR"
 uci() { :; }

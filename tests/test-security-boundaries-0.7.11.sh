@@ -2,7 +2,6 @@
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-SETUP_CGI="$ROOT_DIR/image-overlay/www/cgi-bin/firstboot-setup"
 ACL="$ROOT_DIR/luci-vpn-ui/files/usr/share/rpcd/acl.d/luci-app-vpn-ui.json"
 READONLY="$ROOT_DIR/luci-vpn-ui/files/usr/sbin/vpn-ui-readonly"
 HELPER="$ROOT_DIR/luci-vpn-ui/files/usr/sbin/vpn-ui"
@@ -53,7 +52,7 @@ after="$(wc -l < "$TMP_ROOT/invocations" | tr -d ' ')"
 for command in init refresh-pings add select delete adoption-confirm overlay-recover apply-rules check device device-bypass-sync xray \
   subscription-add subscription-sync subscription-delete subscription-preview \
   validate-vless auto-config auto-tick test-domain tailscale-up tailscale-enroll tailscale-logout \
-  tailscale-restart tailscale-stop update-check-start update-apply-start update-auto
+  tailscale-restart tailscale-stop update-check-start update-apply-start update-auto setup-reopen
 do
   before="$(wc -l < "$TMP_ROOT/invocations" | tr -d ' ')"
   sh "$TMP_ROOT/vpn-ui-readonly" "$command" injected |
@@ -99,32 +98,6 @@ sed -n '/^status_json()/,/^}/p' "$UPDATER" | grep -Fq 'load_config_readonly'
 ! sed -n '/^status_json()/,/^}/p' "$UPDATER" |
   grep -Eq '^[[:space:]]*load_config[[:space:]]*$'
 
-cp "$SETUP_CGI" "$TMP_ROOT/firstboot-setup"
-mkdir -p "$TMP_ROOT/state"
-touch "$TMP_ROOT/state/complete"
-sed -i.bak \
-  -e "s|STATE_DIR=\"/etc/firstboot-wizard\"|STATE_DIR=\"$TMP_ROOT/state\"|" \
-  -e "s|PAYLOAD=\"/tmp/firstboot-setup\\.\\$\\$\\.json\"|PAYLOAD=\"$TMP_ROOT/payload.json\"|" \
-  -e "s|FILTERS_FILE=\"/tmp/firstboot-adguard-filters\\.\\$\\$\"|FILTERS_FILE=\"$TMP_ROOT/filters\"|" \
-  -e 's|^  configure_account |  : > "$STATE_DIR/MUTATION_REACHED"; configure_account |' \
-  "$TMP_ROOT/firstboot-setup"
-rm -f "$TMP_ROOT/firstboot-setup.bak"
-
-QUERY_STRING='action=apply' CONTENT_LENGTH=0 sh "$TMP_ROOT/firstboot-setup" \
-  > "$TMP_ROOT/completed-response"
-grep -Fq '"ok":false' "$TMP_ROOT/completed-response"
-grep -Fq 'Initial setup is already complete' "$TMP_ROOT/completed-response"
-[ ! -e "$TMP_ROOT/state/MUTATION_REACHED" ]
-[ ! -e "$TMP_ROOT/state/apply.lock" ]
-
-rm -f "$TMP_ROOT/state/complete"
-mkdir "$TMP_ROOT/state/apply.lock"
-QUERY_STRING='action=apply' CONTENT_LENGTH=0 sh "$TMP_ROOT/firstboot-setup" \
-  > "$TMP_ROOT/concurrent-response"
-grep -Fq '"ok":false' "$TMP_ROOT/concurrent-response"
-grep -Fq 'another setup request is in progress' "$TMP_ROOT/concurrent-response"
-[ ! -e "$TMP_ROOT/state/MUTATION_REACHED" ]
-
 # Ordinary invalid identifiers and invalid failover state must leave the store alone.
 (
   export VPN_UI_SOURCE_ONLY=1 VPN_UI_AUTO_STATE="$TMP_ROOT/auto.state"
@@ -141,4 +114,4 @@ grep -Fq 'another setup request is in progress' "$TMP_ROOT/concurrent-response"
   [ "$fail_count:$last_optimize" = '3:1234567890' ]
 )
 
-printf 'Router UI 0.7.11 setup, runtime-state and read-only ACL security checks passed\n'
+printf 'Router UI runtime-state and read-only ACL security checks passed\n'

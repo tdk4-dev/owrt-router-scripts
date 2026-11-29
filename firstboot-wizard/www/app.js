@@ -1,4 +1,4 @@
-const steps = [
+let steps = [
   {
     id: 'account',
     label: 'Account',
@@ -38,6 +38,8 @@ const steps = [
 
 const state = {
   ready: false,
+  reopened: false,
+  closed: false,
   step: 0,
   errors: [],
   applying: false,
@@ -75,6 +77,15 @@ const state = {
 
 const app = document.querySelector('#app');
 const routerApiMode = window.location.pathname.startsWith('/setup/');
+const setupToken = routerApiMode ? new URLSearchParams(window.location.hash.slice(1)).get('reopen') : null;
+if (setupToken !== null)
+  window.history.replaceState(null, '', window.location.pathname + window.location.search);
+
+function setupHeaders(headers = {}) {
+  if (setupToken)
+    headers['X-Premier-Setup-Token'] = setupToken;
+  return headers;
+}
 
 function apiUrl(action) {
   if (routerApiMode)
@@ -475,6 +486,16 @@ function renderReview() {
   if (state.applied)
     return renderApplied();
 
+  if (state.reopened)
+    return `
+      <div class="review">
+        ${reviewRow('Router', state.router.hostname || state.router.lanIp)}
+        ${reviewRow('SSH login', state.form.account.login)}
+        ${reviewRow('SSH password', 'Will be updated')}
+        ${reviewRow('SSH keys', state.form.account.authorizedKeys.trim() ? 'Will be replaced' : 'Keep existing keys')}
+      </div>
+    `;
+
   return `
     <div class="review">
       ${reviewRow('Router', `${state.router.hostname} on ${state.router.lanIp}`)}
@@ -513,7 +534,7 @@ function renderApplied() {
       `).join('')}
     </div>
     <div class="review">
-      ${reviewRow('Mock apply id', apply.id)}
+      ${reviewRow('Setup ID', apply.id)}
       ${reviewRow('Applied at', apply.appliedAt)}
       ${reviewRow('VPN panel', router.vpnUrl || '-')}
       ${reviewRow('AdGuard', adguardEnabled ? 'Configured' : 'Skipped')}
@@ -550,6 +571,17 @@ function renderErrors() {
 }
 
 function render() {
+  if (state.closed) {
+    app.innerHTML = `
+      <div class="setup"><section class="content">
+        <h1>Setup session closed</h1>
+        ${renderErrors()}
+        <a href="/cgi-bin/luci/admin/system/premier-setup">Open Router Setup in LuCI</a>
+      </section></div>
+    `;
+    return;
+  }
+
   if (!state.ready) {
     app.innerHTML = '<div class="setup"><div class="content"><h1>Loading setup assistant</h1></div></div>';
     return;
@@ -679,13 +711,20 @@ async function applySetup() {
   try {
     const response = await fetch(apiUrl('apply'), {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: setupHeaders({ 'content-type': 'application/json' }),
       body: JSON.stringify(state.form)
     });
     const payload = await response.json();
-    if (!payload.ok)
+    if (!payload.ok) {
+      if (setupToken && response.status !== 409)
+        state.closed = true;
       throw new Error((payload.errors || ['Apply failed']).join(' '));
+    }
     state.applied = payload.data;
+    state.form.account.password = '';
+    state.form.account.passwordConfirm = '';
+    state.form.vpn.vlessUrl = '';
+    state.form.tailscale.authKey = '';
   }
   catch (error) {
     state.errors = [error.message];
@@ -700,9 +739,16 @@ async function bootstrap() {
   bindEvents();
   render();
 
-  const response = await fetch(apiUrl('bootstrap'));
+  const response = await fetch(apiUrl('bootstrap'), { cache: 'no-store', headers: setupHeaders() });
   const payload = await response.json();
+  if (!payload.ok) {
+    state.closed = routerApiMode && response.status === 403;
+    throw new Error((payload.errors || ['Setup is unavailable.']).join(' '));
+  }
   const data = payload.data || {};
+  state.reopened = data.reopened === true;
+  if (state.reopened)
+    steps = steps.filter(step => step.id === 'account' || step.id === 'review');
 
   state.router = data.router || state.router;
   state.filters = data.adguard?.filters || [];
@@ -720,7 +766,7 @@ async function bootstrap() {
 }
 
 bootstrap().catch(error => {
-  state.ready = true;
+  state.closed = true;
   state.errors = [error.message];
   render();
 });

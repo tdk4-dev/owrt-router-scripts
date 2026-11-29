@@ -4784,6 +4784,15 @@ case "${1:-status}" in
   tailscale-stop)
     cmd_tailscale_stop
     ;;
+  setup-reopen)
+    [ "$#" -eq 1 ] || die_json "setup-reopen takes no arguments"
+    update_mutation_status && [ "$UPDATE_MUTATIONS_ALLOWED" = true ] ||
+      die_json "setup is unavailable during an update"
+    setup_lib="${ROOT_PREFIX}/usr/libexec/premier-router/setup-access.sh"
+    [ -f "$setup_lib" ] || die_json "the optional setup package is not installed"
+    . "$setup_lib"
+    setup_issue_reopen || die_json "could not open a new setup session"
+    ;;
   update-status)
     cmd_update status
     ;;

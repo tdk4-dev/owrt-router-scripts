@@ -230,7 +230,10 @@ install_project_feed() {
 install_project_feed
 
 rm -rf "$OVERLAY"
-mkdir -p "$OVERLAY/www"
+mkdir -p "$OVERLAY/www" "$OVERLAY/etc/firstboot-wizard"
+chmod 700 "$OVERLAY/etc/firstboot-wizard"
+: > "$OVERLAY/etc/firstboot-wizard/factory-initial"
+chmod 600 "$OVERLAY/etc/firstboot-wizard/factory-initial"
 copy_root_redirect="$ROOT_DIR/image-overlay/www/index.html"
 if [ -f "$copy_root_redirect" ]; then
   cp "$copy_root_redirect" "$OVERLAY/www/index.html"
