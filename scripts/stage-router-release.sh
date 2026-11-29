@@ -14,7 +14,8 @@ INSTALLED_SET_DIR="${INSTALLED_SET_DIR:-$OUT_ROOT/installed-package-set}"
 RELEASE_DIR="${RELEASE_DIR:-$OUT_ROOT/release-v$APP_VERSION}"
 case "$APP_VERSION" in *-rc.*) DEFAULT_RELEASE_CHANNEL=candidate ;; *) DEFAULT_RELEASE_CHANNEL=stable ;; esac
 RELEASE_CHANNEL="${RELEASE_CHANNEL:-$DEFAULT_RELEASE_CHANNEL}"
-SOURCE_COMMIT="${SOURCE_COMMIT:-$(git -C "$ROOT_DIR" rev-parse HEAD)}"
+STAGING_SCRIPT_COMMIT="$(git -C "$ROOT_DIR" rev-parse HEAD)"
+SOURCE_COMMIT="${SOURCE_COMMIT:-$STAGING_SCRIPT_COMMIT}"
 SOURCE_DIRTY="${SOURCE_DIRTY:-}"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT_DIR" show -s --format=%ct "$SOURCE_COMMIT")}"
 USIGN_BIN="${USIGN_BIN:-usign}"
@@ -44,6 +45,7 @@ case "$SOURCE_DIRTY" in true|false) ;; *) fail "SOURCE_DIRTY must be true or fal
 pr_require_active_signing_key || exit 1
 if [ "$STRICT_RELEASE" = 1 ]; then
   [ "$SOURCE_DIRTY" = false ] || fail "strict release refuses dirty source"
+  [ "$SOURCE_COMMIT" = "$STAGING_SCRIPT_COMMIT" ] || fail "strict staging must use the artifact source commit"
   case "$RELEASE_KEY_ID" in test-*|dev-*|development-*) fail "strict release refuses a development key ID" ;; esac
   grep -qi 'development\|test key' "$RELEASE_PUBLIC_KEY" &&
     fail "strict release refuses a development public key"
@@ -402,6 +404,7 @@ jq -n \
   --arg app_version "$APP_VERSION" \
   --arg package_version "$PKG_VERSION" \
   --arg source_commit "$SOURCE_COMMIT" \
+  --arg staging_script_commit "$STAGING_SCRIPT_COMMIT" \
   --argjson source_dirty "$SOURCE_DIRTY" \
   --argjson source_date_epoch "$SOURCE_DATE_EPOCH" \
   --arg signing_key_id "$RELEASE_KEY_ID" \
@@ -409,7 +412,7 @@ jq -n \
   --argjson canonical_ipks "$IPK_PROVENANCE" \
   --argjson images "$IMAGES_JSON" \
   '{schema_version:1,app_version:$app_version,package_version:$package_version,
-    source_commit:$source_commit,source_dirty:$source_dirty,
+    source_commit:$source_commit,staging_script_commit:$staging_script_commit,source_dirty:$source_dirty,
     source_date_epoch:$source_date_epoch,signing_key_id:$signing_key_id,
     signing_key_fingerprint:$signing_key_fingerprint,
     canonical_ipks:$canonical_ipks,derived_images:$images}' |
@@ -420,6 +423,7 @@ jq -n \
 if [ -n "${FACTORY_PRODUCT_VERSION:-}" ]; then
   RELEASE_DIR="$RELEASE_DIR" \
     FACTORY_PRODUCT_VERSION="$FACTORY_PRODUCT_VERSION" \
+    FACTORY_SEMVER="${FACTORY_SEMVER:-}" \
     FACTORY_RELEASE_PUBLISHED_AT="${FACTORY_RELEASE_PUBLISHED_AT:-$GENERATED_AT}" \
     FACTORY_REQUIRED_PERSISTENT_BYTES="${FACTORY_REQUIRED_PERSISTENT_BYTES:-2097152}" \
     FACTORY_REQUIRED_TMP_BYTES="${FACTORY_REQUIRED_TMP_BYTES:-1131520}" \
