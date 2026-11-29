@@ -9,7 +9,10 @@ SETUP_ACCESS_LIB="/usr/libexec/premier-router/setup-access.sh"
 COMPLETE_FILE="$SETUP_STATE_DIR/complete"
 SETUP_CATALOG="/www/setup/catalog.json"
 CATALOG_VERSION=1
-REOPEN_TOKEN="${HTTP_X_PREMIER_SETUP_TOKEN:-}"
+REOPEN_TOKEN=
+case "${HTTP_AUTHORIZATION:-}" in
+  'Bearer '*) REOPEN_TOKEN="${HTTP_AUTHORIZATION#Bearer }" ;;
+esac
 REOPENING=false
 PAYLOAD=
 FILTERS_FILE=

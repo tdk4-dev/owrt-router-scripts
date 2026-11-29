@@ -58,7 +58,7 @@ if (setupToken !== null)
 
 function setupHeaders(headers = {}) {
   if (setupToken)
-    headers['X-Premier-Setup-Token'] = setupToken;
+    headers.Authorization = 'Bearer ' + setupToken;
   return headers;
 }
 

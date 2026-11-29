@@ -13,7 +13,8 @@ setup_initial_open() {
 setup_reopen_lock() {
   [ ! -L "$SETUP_REOPEN_DIR" ] &&
     (mkdir -m 700 "$SETUP_REOPEN_DIR" 2>/dev/null ||
-      [ "$(stat -c '%u:%a' "$SETUP_REOPEN_DIR" 2>/dev/null)" = '0:700' ]) &&
+      LC_ALL=C ls -ldn "$SETUP_REOPEN_DIR" 2>/dev/null |
+        awk 'NR == 1 { exit !(substr($1, 1, 10) == "drwx------" && $3 == 0); } END { if (NR == 0) exit 1; }') &&
     mkdir "$SETUP_REOPEN_DIR/lock" 2>/dev/null
 }
 
@@ -57,7 +58,7 @@ setup_issue_reopen() (
   pending="$SETUP_REOPEN_DIR/lock/grant"
   trap 'rm -f "$pending"; setup_reopen_unlock' EXIT
   trap 'exit 1' HUP INT TERM
-  token="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" || return 1
+  token="$(hexdump -n 32 -ve '1/1 "%02x"' /dev/urandom)" || return 1
   setup_valid_token "$token" || return 1
   now="$(setup_uptime)" || return 1
   printf '%s %s\n' "$token" "$((now + SETUP_REOPEN_TTL))" > "$pending" &&
