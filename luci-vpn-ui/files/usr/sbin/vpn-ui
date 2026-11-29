@@ -17,6 +17,7 @@ AUTO_CONFIG="${VPN_UI_AUTO_CONFIG:-${ROOT_PREFIX}/etc/xray/vpn-ui-auto.conf}"
 AUTO_POOL_FILE="${VPN_UI_AUTO_POOL_FILE:-${ROOT_PREFIX}/etc/xray/vpn-ui-auto-pool.txt}"
 RUNTIME_DIR="${ROOT_PREFIX}/var/run/premier-router-vpn-ui"
 AUTO_STATE="${VPN_UI_AUTO_STATE:-$RUNTIME_DIR/auto-state}"
+AUTO_HEALTH_POLICY="${VPN_UI_AUTO_HEALTH_POLICY:-${ROOT_PREFIX}/etc/premier-router/vpn-health-target}"
 PING_DIR="${VPN_UI_PING_DIR:-$RUNTIME_DIR/https-latency}"
 RUNTIME_WORK="${TMPDIR:-/tmp}"
 VERSION_FILE="${VPN_UI_VERSION_FILE:-${ROOT_PREFIX}/usr/share/vpn-ui/version}"
@@ -3753,6 +3754,11 @@ EOF
     i=$((i + 1))
   done
 
+  if [ "${1:-}" = health ]; then
+    health_response "socks5h://127.0.0.1:$port" "$password" "$body"
+    exit $?
+  fi
+
   rc=0
   result="$(LC_ALL=C curl -q -4 -fsS --proto '=https' --noproxy '' \
     --connect-timeout 4 --max-time 8 --max-filesize 64 \
@@ -3774,6 +3780,30 @@ EOF
     }
     END { exit !ok }'
 )
+
+with_profile_health_proxy() {
+  probe_profile_https health
+}
+
+load_health_policy() {
+  local extra
+  [ -f "$AUTO_HEALTH_POLICY" ] && [ ! -L "$AUTO_HEALTH_POLICY" ] || return 1
+  IFS=' ' read -r HEALTH_URL HEALTH_BYTES HEALTH_SHA256 extra < "$AUTO_HEALTH_POLICY" || return 1
+  [ -z "$extra" ] && [ "$HEALTH_BYTES" = 262144 ] || return 1
+  printf '%s\n' "$HEALTH_URL" | LC_ALL=C grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]+$' &&
+    printf '%s\n' "$HEALTH_SHA256" | grep -Eq '^[a-f0-9]{64}$'
+}
+
+health_response() {
+  local proxy="$1" password="$2" body="$3" status digest
+  status="$(LC_ALL=C curl -q -4 -fsS --proto '=https' --noproxy '' \
+    --connect-timeout 4 --max-time 8 --max-filesize "$HEALTH_BYTES" \
+    --proxy "$proxy" --proxy-user "probe:$password" \
+    -o "$body" -w '%{http_code}' "$HEALTH_URL" 2>/dev/null)" || return 1
+  [ "$status" = 200 ] && [ "$(wc -c < "$body" | tr -d ' ')" = "$HEALTH_BYTES" ] || return 1
+  digest="$(sha256sum "$body")" || return 1
+  [ "${digest%% *}" = "$HEALTH_SHA256" ]
+}
 
 profile_ping_cached() {
   local id="$1" file="$PING_DIR/$1" profile="$PROFILE_DIR/$1.conf" measured digest result now
@@ -3820,12 +3850,13 @@ load_auto_config() {
 }
 
 auto_json() {
-  local first id
+  local first id health_ready=false
   load_auto_config
-  printf '{"failover":%s,"periodic":%s,"periodic_hours":%s,"failure_limit":%s,"pool":[' \
+  load_health_policy && health_ready=true
+  printf '{"failover":%s,"periodic":%s,"periodic_hours":%s,"failure_limit":%s,"health_ready":%s,"pool":[' \
     "$([ "$AUTO_FAILOVER" = "1" ] && printf true || printf false)" \
     "$([ "$AUTO_PERIODIC" = "1" ] && printf true || printf false)" \
-    "${AUTO_PERIODIC_HOURS:-12}" "${AUTO_FAILURE_LIMIT:-3}"
+    "${AUTO_PERIODIC_HOURS:-12}" "${AUTO_FAILURE_LIMIT:-3}" "$health_ready"
   first=1
   if [ -f "$AUTO_POOL_FILE" ]; then
     while IFS= read -r id || [ -n "$id" ]; do
@@ -4670,6 +4701,7 @@ cmd_auto_config() {
     }
   done < "$tmp"
   if [ "$failover" = "1" ] || [ "$periodic" = "1" ]; then
+    load_health_policy || die_json "automatic switching requires a verified VPN health target"
     [ -s "$tmp" ] || {
       rm -f "$tmp"
       die_json "select at least one profile for the auto-switch pool"
@@ -4687,6 +4719,9 @@ EOF
   mv "$config_tmp" "$AUTO_CONFIG" || die_json "automatic-switch configuration commit failed"
   mv "$tmp" "$AUTO_POOL_FILE" || die_json "automatic-switch pool commit failed"
   chmod 600 "$AUTO_CONFIG" "$AUTO_POOL_FILE" || die_json "automatic-switch file permissions failed"
+  [ ! -L "$RUNTIME_DIR/auto-tick.lock" ] || exit 0
+  exec 8>"$RUNTIME_DIR/auto-tick.lock"
+  flock -n 8 || exit 0
   load_auto_config
   [ "$AUTO_FAILOVER" = "$failover" ] && [ "$AUTO_PERIODIC" = "$periodic" ] &&
     [ "$AUTO_PERIODIC_HOURS" = "$hours" ] &&
@@ -4706,7 +4741,7 @@ best_pool_profile() {
     probe="$(tcp_probe_ms "$P_HOST" "$P_PORT")"
     numeric="$(ping_numeric "$probe")"
     [ -n "$numeric" ] || continue
-    if [ -z "$best_ms" ] || [ "$numeric" -lt "$best_ms" ]; then
+    if { [ -z "$best_ms" ] || [ "$numeric" -lt "$best_ms" ]; } && with_profile_health_proxy; then
       best_id="$id"
       best_ms="$numeric"
     fi
@@ -4751,6 +4786,7 @@ cmd_auto_tick() {
   runtime_memory_maintenance
   load_auto_config
   [ "$AUTO_FAILOVER" = "1" ] || [ "$AUTO_PERIODIC" = "1" ] || exit 0
+  load_health_policy || exit 0
   selected="$(cat "$SELECTED_FILE" 2>/dev/null || true)"
   valid_config_id "$selected" || exit 0
   selected_file="$PROFILE_DIR/$selected.conf"
@@ -4762,24 +4798,29 @@ cmd_auto_tick() {
   load_profile_file "$selected_file" || return 1
   probe="$(tcp_probe_ms "$P_HOST" "$P_PORT")"
   current_ms="$(ping_numeric "$probe")"
+  if [ -n "$current_ms" ] && ! with_profile_health_proxy; then
+    current_ms=""
+  fi
 
   if [ "$AUTO_FAILOVER" = "1" ]; then
     if [ -z "$current_ms" ]; then
-      fail_count=$((fail_count + 1))
+      if [ "$fail_count" -lt "${AUTO_FAILURE_LIMIT:-3}" ]; then
+        fail_count=$((fail_count + 1))
+      fi
       if [ "$fail_count" -ge "${AUTO_FAILURE_LIMIT:-3}" ]; then
         read -r best_id best_ms <<EOF
 $(best_pool_profile "$selected")
 EOF
         if [ -n "$best_id" ]; then
+          [ "$(cat "$SELECTED_FILE" 2>/dev/null || true)" = "$selected" ] || exit 0
           if adoption_state_load; then
             apply_adopted_rules "$DOMAINS_FILE" "$IPS_FILE" "$best_id" || return 1
           else
             render_and_apply "$best_id" "$DOMAINS_FILE" "$IPS_FILE" "0" || return 1
           fi
-          selected="$best_id"
-          current_ms="$best_ms"
+          write_auto_state 0 "$now"
+          return
         fi
-        fail_count=0
       fi
     else
       fail_count=0
@@ -4794,6 +4835,7 @@ EOF
     if [ -n "$best_id" ] && [ -n "$best_ms" ]; then
       threshold=$((current_ms * 65 / 100))
       if [ "$best_ms" -le "$threshold" ] && [ $((current_ms - best_ms)) -ge 30 ]; then
+        [ "$(cat "$SELECTED_FILE" 2>/dev/null || true)" = "$selected" ] || exit 0
         if adoption_state_load; then
           apply_adopted_rules "$DOMAINS_FILE" "$IPS_FILE" "$best_id" || return 1
         else
