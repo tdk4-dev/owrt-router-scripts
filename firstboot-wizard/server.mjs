@@ -9,135 +9,8 @@ const webDir = join(rootDir, 'www');
 const port = Number(process.env.PORT || 8787);
 const adguardAvailable = process.env.MOCK_ADGUARD_INSTALLED === '1';
 
-const adguardFilters = [
-  {
-    id: 'registry-1hosts-lite',
-    name: '1Hosts (Lite)',
-    url: 'https://adguardteam.github.io/HostlistsRegistry/assets/filter_24.txt',
-    category: 'General',
-    enabled: false
-  },
-  {
-    id: 'registry-1hosts-mini',
-    name: '1Hosts (mini)',
-    url: 'https://adguardteam.github.io/HostlistsRegistry/assets/filter_38.txt',
-    category: 'General',
-    enabled: false
-  },
-  {
-    id: '1',
-    name: 'AdGuard DNS filter',
-    url: 'https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt',
-    category: 'General',
-    enabled: true
-  },
-  {
-    id: '1779019548',
-    name: 'AdGuard DNS Popup Hosts filter',
-    url: 'https://adguardteam.github.io/HostlistsRegistry/assets/filter_59.txt',
-    category: 'General',
-    enabled: true
-  },
-  {
-    id: 'registry-awavenue',
-    name: 'AWAvenue Ads Rule',
-    url: 'https://adguardteam.github.io/HostlistsRegistry/assets/filter_53.txt',
-    category: 'General',
-    enabled: false
-  },
-  {
-    id: 'registry-dan-pollock',
-    name: "Dan Pollock's List",
-    url: 'https://adguardteam.github.io/HostlistsRegistry/assets/filter_4.txt',
-    category: 'General',
-    enabled: false
-  },
-  {
-    id: 'registry-hagezi-normal',
-    name: "HaGeZi's Normal Blocklist",
-    url: 'https://adguardteam.github.io/HostlistsRegistry/assets/filter_34.txt',
-    category: 'General',
-    enabled: false
-  },
-  {
-    id: 'registry-hagezi-pro',
-    name: "HaGeZi's Pro Blocklist",
-    url: 'https://adguardteam.github.io/HostlistsRegistry/assets/filter_48.txt',
-    category: 'General',
-    enabled: false
-  },
-  {
-    id: 'registry-hagezi-pro-plus',
-    name: "HaGeZi's Pro++ Blocklist",
-    url: 'https://adguardteam.github.io/HostlistsRegistry/assets/filter_50.txt',
-    category: 'General',
-    enabled: false
-  },
-  {
-    id: '1779019549',
-    name: "HaGeZi's Ultimate Blocklist",
-    url: 'https://adguardteam.github.io/HostlistsRegistry/assets/filter_49.txt',
-    category: 'General',
-    enabled: true
-  },
-  {
-    id: 'registry-oisd-small',
-    name: 'OISD Blocklist Small',
-    url: 'https://adguardteam.github.io/HostlistsRegistry/assets/filter_27.txt',
-    category: 'General',
-    enabled: false
-  },
-  {
-    id: 'registry-oisd-big',
-    name: 'OISD Blocklist Big',
-    url: 'https://adguardteam.github.io/HostlistsRegistry/assets/filter_5.txt',
-    category: 'General',
-    enabled: false
-  },
-  {
-    id: 'registry-peter-lowe',
-    name: "Peter Lowe's Blocklist",
-    url: 'https://adguardteam.github.io/HostlistsRegistry/assets/filter_3.txt',
-    category: 'General',
-    enabled: false
-  },
-  {
-    id: 'registry-steven-black',
-    name: "Steven Black's List",
-    url: 'https://adguardteam.github.io/HostlistsRegistry/assets/filter_33.txt',
-    category: 'General',
-    enabled: false
-  },
-  {
-    id: 'registry-dandelion-push',
-    name: "Dandelion Sprout's Anti Push Notifications",
-    url: 'https://adguardteam.github.io/HostlistsRegistry/assets/filter_39.txt',
-    category: 'Other',
-    enabled: false
-  },
-  {
-    id: 'registry-dandelion-game',
-    name: "Dandelion Sprout's Game Console Adblock List",
-    url: 'https://adguardteam.github.io/HostlistsRegistry/assets/filter_6.txt',
-    category: 'Other',
-    enabled: false
-  },
-  {
-    id: 'registry-hagezi-allow-referral',
-    name: "HaGeZi's Allowlist Referral",
-    url: 'https://adguardteam.github.io/HostlistsRegistry/assets/filter_61.txt',
-    category: 'Other',
-    enabled: false
-  },
-  {
-    id: '2',
-    name: 'AdAway Default Blocklist',
-    url: 'https://adguardteam.github.io/HostlistsRegistry/assets/filter_2.txt',
-    category: 'Other',
-    enabled: true
-  }
-];
-
+const catalog = JSON.parse(await readFile(join(webDir, 'catalog.json'), 'utf8'));
+const adguardFilters = catalog.adguard_filters;
 let lastApply = null;
 
 const contentTypes = {
@@ -292,13 +165,7 @@ async function handleApi(req, res, pathname) {
         appliedAt: new Date().toISOString(),
         preview: redactedApply(payload),
         phases: [
-          'Set root account and SSH keys',
-          'Configure LAN on 10.77.0.1',
-          payload.adguard?.enabled && adguardAvailable
-            ? 'Configure AdGuardHome filters' : 'Skip optional AdGuardHome',
-          payload.vpn?.enabled ? 'Render and test Xray config' : 'Disable Xray services',
-          payload.tailscale?.enabled ? 'Run tailscale up' : 'Leave Tailscale logged out',
-          'Mark first-boot setup complete'
+          'phase.account', 'phase.network', 'phase.wifi', 'phase.adguard', 'phase.vpn', 'phase.tailscale', 'phase.complete'
         ]
       };
       sendJson(res, 200, { ok: true, data: lastApply });

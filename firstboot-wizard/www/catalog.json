@@ -1,0 +1,268 @@
+{
+  "schema_version": 1,
+  "steps": [
+    {
+      "id": "account",
+      "available_on_reopen": true,
+      "fields": [
+        "router.hostname",
+        "account.login",
+        "account.password",
+        "account.passwordConfirm",
+        "account.authorizedKeys"
+      ]
+    },
+    {
+      "id": "wifi",
+      "available_on_reopen": false,
+      "fields": [
+        "wifi.enabled",
+        "wifi.ssid",
+        "wifi.security",
+        "wifi.password",
+        "wifi.country",
+        "wifi.enable2g",
+        "wifi.enable5g",
+        "wifi.channel2g",
+        "wifi.channel5g",
+        "wifi.hidden",
+        "wifi.isolate"
+      ]
+    },
+    {
+      "id": "vpn",
+      "available_on_reopen": false,
+      "fields": [
+        "vpn.enabled",
+        "vpn.vlessUrl"
+      ]
+    },
+    {
+      "id": "adguard",
+      "available_on_reopen": false,
+      "fields": [
+        "adguard.enabled",
+        "adguard.selectedFilterIds"
+      ]
+    },
+    {
+      "id": "tailscale",
+      "available_on_reopen": false,
+      "fields": [
+        "tailscale.enabled",
+        "tailscale.loginServer",
+        "tailscale.authKey"
+      ]
+    },
+    {
+      "id": "review",
+      "available_on_reopen": true,
+      "fields": []
+    }
+  ],
+  "normalization": {
+    "trim_ascii": [
+      "account.login",
+      "vpn.vlessUrl",
+      "tailscale.loginServer",
+      "tailscale.authKey",
+      "router.hostname",
+      "wifi.ssid",
+      "wifi.country"
+    ]
+  },
+  "adguard_filters": [
+    {
+      "id": "registry-1hosts-lite",
+      "name": "1Hosts (Lite)",
+      "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_24.txt",
+      "category": "general",
+      "enabled": false,
+      "service_id": 2400
+    },
+    {
+      "id": "registry-1hosts-mini",
+      "name": "1Hosts (mini)",
+      "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_38.txt",
+      "category": "general",
+      "enabled": false,
+      "service_id": 3800
+    },
+    {
+      "id": "1",
+      "name": "AdGuard DNS filter",
+      "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt",
+      "category": "general",
+      "enabled": true,
+      "service_id": 1
+    },
+    {
+      "id": "1779019548",
+      "name": "AdGuard DNS Popup Hosts filter",
+      "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_59.txt",
+      "category": "general",
+      "enabled": true,
+      "service_id": 1779019548
+    },
+    {
+      "id": "registry-awavenue",
+      "name": "AWAvenue Ads Rule",
+      "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_53.txt",
+      "category": "general",
+      "enabled": false,
+      "service_id": 5300
+    },
+    {
+      "id": "registry-dan-pollock",
+      "name": "Dan Pollock's List",
+      "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_4.txt",
+      "category": "general",
+      "enabled": false,
+      "service_id": 400
+    },
+    {
+      "id": "registry-hagezi-normal",
+      "name": "HaGeZi's Normal Blocklist",
+      "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_34.txt",
+      "category": "general",
+      "enabled": false,
+      "service_id": 3400
+    },
+    {
+      "id": "registry-hagezi-pro",
+      "name": "HaGeZi's Pro Blocklist",
+      "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_48.txt",
+      "category": "general",
+      "enabled": false,
+      "service_id": 4800
+    },
+    {
+      "id": "registry-hagezi-pro-plus",
+      "name": "HaGeZi's Pro++ Blocklist",
+      "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_50.txt",
+      "category": "general",
+      "enabled": false,
+      "service_id": 5000
+    },
+    {
+      "id": "1779019549",
+      "name": "HaGeZi's Ultimate Blocklist",
+      "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_49.txt",
+      "category": "general",
+      "enabled": true,
+      "service_id": 1779019549
+    },
+    {
+      "id": "registry-oisd-small",
+      "name": "OISD Blocklist Small",
+      "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_27.txt",
+      "category": "general",
+      "enabled": false,
+      "service_id": 2700
+    },
+    {
+      "id": "registry-oisd-big",
+      "name": "OISD Blocklist Big",
+      "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_5.txt",
+      "category": "general",
+      "enabled": false,
+      "service_id": 500
+    },
+    {
+      "id": "registry-peter-lowe",
+      "name": "Peter Lowe's Blocklist",
+      "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_3.txt",
+      "category": "general",
+      "enabled": false,
+      "service_id": 300
+    },
+    {
+      "id": "registry-steven-black",
+      "name": "Steven Black's List",
+      "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_33.txt",
+      "category": "general",
+      "enabled": false,
+      "service_id": 3300
+    },
+    {
+      "id": "registry-dandelion-push",
+      "name": "Dandelion Sprout's Anti Push Notifications",
+      "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_39.txt",
+      "category": "other",
+      "enabled": false,
+      "service_id": 3900
+    },
+    {
+      "id": "registry-dandelion-game",
+      "name": "Dandelion Sprout's Game Console Adblock List",
+      "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_6.txt",
+      "category": "other",
+      "enabled": false,
+      "service_id": 600
+    },
+    {
+      "id": "registry-hagezi-allow-referral",
+      "name": "HaGeZi's Allowlist Referral",
+      "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_61.txt",
+      "category": "other",
+      "enabled": false,
+      "service_id": 6100
+    },
+    {
+      "id": "2",
+      "name": "AdAway Default Blocklist",
+      "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_2.txt",
+      "category": "other",
+      "enabled": true,
+      "service_id": 2
+    }
+  ],
+  "wifi": {
+    "security": [
+      "sae-mixed",
+      "psk2",
+      "sae",
+      "none"
+    ],
+    "channels": {
+      "2g": [
+        "auto",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        "10",
+        "11",
+        "12",
+        "13"
+      ],
+      "5g": [
+        "auto",
+        "36",
+        "40",
+        "44",
+        "48",
+        "100",
+        "104",
+        "108",
+        "112",
+        "116",
+        "120",
+        "124",
+        "128",
+        "132",
+        "136",
+        "140",
+        "149",
+        "153",
+        "157",
+        "161"
+      ]
+    }
+  }
+}

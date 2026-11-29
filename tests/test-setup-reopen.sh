@@ -16,7 +16,8 @@ sed -e "s|^SETUP_STATE_DIR=.*|SETUP_STATE_DIR=$TMP_ROOT/state|" \
   -e "s|< /proc/uptime|< $TMP_ROOT/uptime|" \
   "$ROOT/image-overlay/usr/libexec/premier-router/setup-access.sh" > "$TMP_ROOT/access"
 sed -e "s|^SETUP_ACCESS_LIB=.*|SETUP_ACCESS_LIB=$TMP_ROOT/access|" \
-  -e 's|^  configure_account .*$|  [ "$REOPENING" = false ] \|\| [ ! -e "$SETUP_REOPEN_DIR/grant" ] \|\| fail "grant was not consumed"; printf "%s\\n" account >> "$SETUP_STATE_DIR/mutations"|' \
+  -e "s|^SETUP_CATALOG=.*|SETUP_CATALOG=$ROOT/firstboot-wizard/www/catalog.json|" \
+  -e 's|^  configure_account .*$|  [ "$login" = root ] \|\| fail "login was not normalized"; [ "$REOPENING" = false ] \|\| [ ! -e "$SETUP_REOPEN_DIR/grant" ] \|\| fail "grant was not consumed"; printf "%s\\n" account >> "$SETUP_STATE_DIR/mutations"|' \
   -e 's|^    configure_network$|    printf "%s\\n" network >> "$SETUP_STATE_DIR/mutations"|' \
   -e 's|^    configure_.*[[:space:]].*$|    :|' \
   -e 's|^    /etc/init.d/firewall restart .*$|    :|' \
@@ -27,10 +28,15 @@ cat > "$TMP_ROOT/bin/jsonfilter" <<'SH'
 set -eu
 case "$4" in
   '@') jq . "$2" ;;
-  *'[*]') jq -r "${4#@}" "$2" ;;
+  *'[*]') jq -r "$(printf '%s' "${4#@}" | sed 's/\[\*\]/[]/g')" "$2" ;;
   *) jq -r "${4#@} // empty" "$2" ;;
 esac
 SH
+cat > "$TMP_ROOT/bin/uci" <<'SH'
+#!/bin/sh
+case "$1" in set|commit) exit 0 ;; *) exit 1 ;; esac
+SH
+chmod 700 "$TMP_ROOT/bin/uci"
 cat > "$TMP_ROOT/bin/stat" <<'SH'
 #!/bin/sh
 if [ "$(uname)" = Darwin ]; then
@@ -42,7 +48,7 @@ chmod 700 "$TMP_ROOT/bin/jsonfilter" "$TMP_ROOT/bin/stat"
 export PATH="$TMP_ROOT/bin:$PATH"
 
 printf '%s\n' '1000.00 1000.00' > "$TMP_ROOT/uptime"
-body='{"account":{"login":"root","password":"fixture-password","passwordConfirm":"fixture-password"},"vpn":{"enabled":false},"adguard":{"enabled":false},"tailscale":{"enabled":false}}'
+body='{"catalogVersion":1,"language":"en","router":{"hostname":"  premier-test  "},"account":{"login":"  root \t","password":"fixture-password","passwordConfirm":"fixture-password"},"vpn":{"enabled":false},"adguard":{"enabled":false},"tailscale":{"enabled":false}}'
 
 request() {
   local method="$1" action="$2" secret="${3:-}"
@@ -77,7 +83,7 @@ request GET bootstrap
 response_json | jq -e '.ok and (.data.reopened | not)' >/dev/null
 request GET apply
 assert_status '405 Method Not Allowed'
-mkdir "$TMP_ROOT/reopen/lock"
+mkdir -p "$TMP_ROOT/reopen/lock"
 request POST apply
 assert_status '409 Conflict'
 rmdir "$TMP_ROOT/reopen/lock"

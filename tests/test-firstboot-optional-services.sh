@@ -25,8 +25,13 @@ SETUP_REOPEN_DIR="$TMP_ROOT/reopen"
 mkdir "$SETUP_STATE_DIR"
 : > "$SETUP_STATE_DIR/factory-initial"
 read_body() { :; }
+load_catalog() { :; }
+uci() { :; }
 json_get() {
   case "$1" in
+    '@.catalogVersion') printf '%s\n' 1 ;;
+    '@.language') printf '%s\n' en ;;
+    '@.router.hostname') printf '%s\n' firstboot-test ;;
     '@.account.login') printf '%s\n' root ;;
     '@.account.password'|'@.account.passwordConfirm') printf '%s\n' secret-password ;;
     '@.account.authorizedKeys') printf '\n' ;;

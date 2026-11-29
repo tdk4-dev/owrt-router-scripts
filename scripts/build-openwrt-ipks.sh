@@ -723,6 +723,8 @@ mkdir -p "$SETUP_ROOT/www/setup"
 copy_file "$ROOT_DIR/firstboot-wizard/www/index.html" "$SETUP_ROOT/www/setup/index.html" 644
 copy_file "$ROOT_DIR/firstboot-wizard/www/styles.css" "$SETUP_ROOT/www/setup/styles.css" 644
 copy_file "$ROOT_DIR/firstboot-wizard/www/app.js" "$SETUP_ROOT/www/setup/app.js" 644
+copy_file "$ROOT_DIR/firstboot-wizard/www/i18n.js" "$SETUP_ROOT/www/setup/i18n.js" 644
+copy_file "$ROOT_DIR/firstboot-wizard/www/catalog.json" "$SETUP_ROOT/www/setup/catalog.json" 644
 for executable in \
   "$SETUP_ROOT/etc/uci-defaults/99-openwrt-fin0-firstboot" \
   "$SETUP_ROOT/www/cgi-bin/firstboot-setup"
