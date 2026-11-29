@@ -19,6 +19,9 @@ case "$RELEASE_CHANNEL" in stable|candidate) ;; *)
   exit 64
 esac
 POINTER_NAME="$RELEASE_CHANNEL-channel.json"
+UPDATE_STATUS_SCHEMA_VERSION=1
+UPDATE_MIN_PERSISTENT_BYTES=1680384
+UPDATE_MIN_TMP_BYTES=1131520
 VERSION_FILE="${VPN_UI_VERSION_FILE:-${ROOT_PREFIX}/usr/share/vpn-ui/version}"
 BUILD_INFO="${VPN_UI_BUILD_INFO:-${ROOT_PREFIX}/usr/share/premier-router/build-info}"
 PUBLIC_KEY="${VPN_UI_RELEASE_PUBLIC_KEY:-${ROOT_PREFIX}/usr/share/premier-router/keys/release.pub}"
@@ -30,6 +33,7 @@ CRON_FILE="${VPN_UI_UPDATE_CRON:-${ROOT_PREFIX}/etc/crontabs/root}"
 RESTART_CRON="${VPN_UI_UPDATE_RESTART_CRON:-1}"
 PERSIST_ROOT="${VPN_UI_UPDATE_PERSIST_ROOT:-${ROOT_PREFIX}/root/premier-router-updates}"
 CACHE_DIR="${VPN_UI_UPDATE_CACHE:-${ROOT_PREFIX}/etc/premier-router/update-cache}"
+DISCOVERY_STATUS="$CACHE_DIR/discovery-status.json"
 LOCK_DIR="${VPN_UI_UPDATE_LOCK:-$PERSIST_ROOT/update.lock}"
 ACTIVE_FILE="${VPN_UI_UPDATE_ACTIVE:-$PERSIST_ROOT/active-transaction}"
 LOG_FILE="${VPN_UI_UPDATE_LOG:-$PERSIST_ROOT/update.log}"
@@ -292,11 +296,11 @@ job_fail() {
   job_load "$id"
 }
 job_succeed_check() {
-  local id="$1" target="$2" checked="$3" current available=false
+  local id="$1" target="$2" checked="$3" release_state="${4:-verified}" current available=false
   job_load "$id" || return 1
   [ "$JOB_KIND" = check ] || return 1
   current="$(current_version)"
-  pr_version_newer "$target" "$current" 2>/dev/null && available=true
+  [ "$release_state" = verified ] && pr_version_newer "$target" "$current" 2>/dev/null && available=true
   JOB_STATE=succeeded
   JOB_CHECKED_AT="$checked"
   JOB_TARGET_VERSION="$target"
@@ -377,8 +381,9 @@ job_status_json() {
   }
   if [ "$JOB_STATE" = running ] || { [ "$JOB_STATE" = starting ] && [ -n "$JOB_WORKER_PID" ]; }; then
     if ! job_process_live; then
-      job_fail "$id" worker_exited "update worker exited before reaching its postcondition" || return 66
-      job_load "$id" || return 66
+      JOB_STATE=failed
+      JOB_ERROR_CODE=worker_exited
+      JOB_ERROR_MESSAGE="update worker exited before reaching its postcondition"
     fi
   fi
   printf '{"ok":true,"job":{"id":'; pr_json_string "$JOB_ID"
@@ -432,8 +437,8 @@ ensure_config() {
   } | atomic_from_stdin "$CONFIG_FILE"
 }
 load_config_readonly() {
-  AUTO_UPDATE="$(read_config_value AUTO_UPDATE "$CONFIG_FILE")"
-  AUTO_SCHEDULE="$(read_config_value AUTO_SCHEDULE "$CONFIG_FILE")"
+  AUTO_UPDATE="$(read_config_value AUTO_UPDATE "$CONFIG_FILE" 2>/dev/null)"
+  AUTO_SCHEDULE="$(read_config_value AUTO_SCHEDULE "$CONFIG_FILE" 2>/dev/null)"
   case "$AUTO_UPDATE" in 0|1) ;; *) AUTO_UPDATE=0 ;; esac
   [ -n "$AUTO_SCHEDULE" ] || AUTO_SCHEDULE='Sunday 04:17'
 }
@@ -711,6 +716,16 @@ pointer_validate() {
   [ -z "$expected_fingerprint" ] || [ "$key_fingerprint" = "$expected_fingerprint" ]
 }
 
+write_discovery_status() {
+  local checked="${3:-$(now)}"
+  {
+    printf '{"state":'; pr_json_string "$1"
+    printf ',"latest":'; pr_json_string "$2"
+    printf ',"checked_at":'; pr_json_string "$checked"
+    printf '}\n'
+  } | atomic_from_stdin "$DISCOVERY_STATUS"
+}
+
 discover_release() {
   local work="$1" source_version="$2" source_proto="$3"
   local pointer="$work/$POINTER_NAME" pointer_sig="$work/$POINTER_NAME.sig"
@@ -718,8 +733,8 @@ discover_release() {
   local manifest_sig="$work/router-release-manifest.json.sig"
   local key_id key_fingerprint tag version expected_hash release_base selected_public_key
 
-  pr_download "$DISCOVERY_BASE/$POINTER_NAME" "$pointer" || return 1
-  pr_download "$DISCOVERY_BASE/$POINTER_NAME.sig" "$pointer_sig" 4096 || return 1
+  pr_download "$DISCOVERY_BASE/$POINTER_NAME" "$pointer" || return 67
+  pr_download "$DISCOVERY_BASE/$POINTER_NAME.sig" "$pointer_sig" 4096 || return 67
   resolve_update_key "$pointer" offer || return 1
   key_id="$PR_TRUSTED_KEY_ID"
   selected_public_key="$PR_TRUSTED_PUBLIC_KEY"
@@ -730,13 +745,20 @@ discover_release() {
   version="$(pr_json_get "$pointer" '@.target_version' '.target_version // empty')"
   expected_hash="$(pr_json_get "$pointer" '@.manifest_sha256' '.manifest_sha256 // empty')"
   release_base="$RELEASE_ORIGIN/releases/download/$tag"
-  pr_download "$release_base/router-release-manifest.json" "$manifest" || return 1
-  pr_download "$release_base/router-release-manifest.json.sig" "$manifest_sig" 4096 || return 1
+  pr_download "$release_base/router-release-manifest.json" "$manifest" || return 67
+  pr_download "$release_base/router-release-manifest.json.sig" "$manifest_sig" 4096 || return 67
   [ "$(pr_sha256 "$manifest")" = "$expected_hash" ] || return 1
   pr_verify_signature "$manifest" "$manifest_sig" "$selected_public_key" || return 1
   [ "$(pr_json_get "$manifest" '@.channel' '.channel // empty')" = "$RELEASE_CHANNEL" ] || return 1
-  pr_manifest_validate "$manifest" "$key_id" "$source_version" "$source_proto" \
-    "$key_fingerprint" || return 1
+  [ "$(pr_json_get "$manifest" '@.app_version' '.app_version // empty')" = "$version" ] || return 1
+  if pr_version_newer "$source_version" "$version"; then
+    printf '%s\n' "$version"
+    return 69
+  fi
+  if ! pr_manifest_validate "$manifest" "$key_id" "$source_version" "$source_proto" "$key_fingerprint"; then
+    printf '%s\n' "$version"
+    return 68
+  fi
   mkdir -p "$CACHE_DIR/$tag" || return 1
   atomic_from_stdin "$CACHE_DIR/$POINTER_NAME" < "$pointer" &&
     atomic_from_stdin "$CACHE_DIR/$POINTER_NAME.sig" < "$pointer_sig" &&
@@ -755,10 +777,11 @@ latest_journal() {
 }
 status_json() {
   local current current_channel latest checked state job_status message target rollback quarantine needs_reboot
+  local cached_state cached_latest release_state activity error_code error_class available compatible journal job_id
   load_config_readonly
   current="$(current_version)"
   case "$current" in
-    *-rc.*|*RC[0-9]*|*-test*) current_channel=candidate ;;
+    *-rc.*|*RC[0-9]*|*-test*|*-dev*) current_channel=candidate ;;
     *) current_channel=stable ;;
   esac
   latest="$current"
@@ -768,8 +791,38 @@ status_json() {
   target=""
   rollback=not_started
   needs_reboot=false
+  error_code=""
+  error_class=""
   if [ -s "$CACHE_DIR/$POINTER_NAME" ]; then
     latest="$(pr_json_get "$CACHE_DIR/$POINTER_NAME" '@.target_version' '.target_version // empty')"
+  fi
+  release_state=unchecked
+  if [ -s "$DISCOVERY_STATUS" ] && [ ! -L "$DISCOVERY_STATUS" ]; then
+    cached_state="$(pr_json_get "$DISCOVERY_STATUS" '@.state' '.state // empty')"
+    cached_latest="$(pr_json_get "$DISCOVERY_STATUS" '@.latest' '.latest // empty')"
+    checked="$(pr_json_get "$DISCOVERY_STATUS" '@.checked_at' '.checked_at // empty')"
+    case "$cached_state" in
+      offline|incompatible|ahead|invalid_metadata|verified)
+        release_state="$cached_state"
+        pr_version_valid "$cached_latest" && latest="$cached_latest"
+        ;;
+    esac
+  elif [ -n "$checked" ]; then
+    release_state=verified
+  fi
+  available=false
+  compatible=false
+  if [ "$release_state" = verified ]; then
+    compatible=true
+    if pr_version_newer "$latest" "$current" 2>/dev/null; then
+      available=true
+      release_state=available
+    elif pr_version_newer "$current" "$latest" 2>/dev/null; then
+      compatible=false
+      release_state=ahead
+    else
+      release_state=current
+    fi
   fi
   if journal="$(latest_journal 2>/dev/null)" && journal_load "$journal"; then
     state="$J_STATE"
@@ -777,27 +830,51 @@ status_json() {
     target="$J_TARGET_APP_VERSION"
     rollback="$J_ROLLBACK_STATUS"
     needs_reboot="$J_NEEDS_REBOOT_VALIDATION"
+    error_code="$J_ERROR_CODE"
+    error_class="$J_ERROR_CLASS"
   fi
   case "$state" in
-    committed) job_status=success ;;
-    committed_pending_reboot_validation) job_status=pending_reboot ;;
-    idle) job_status=idle ;;
+    committed) job_status=success; activity=success ;;
+    committed_pending_reboot_validation) job_status=pending_reboot; activity=pending_reboot ;;
+    idle) job_status=idle; activity=idle ;;
     failed_before_mutation|rolled_back|rollback_failed|recovery_required)
-      job_status=failed ;;
-    *) job_status=running ;;
+      job_status=failed; activity=failed ;;
+    discovered) job_status=running; activity=verifying ;;
+    preflight|downloaded) job_status=running; activity=verifying ;;
+    verified|snapshot_ready|applying) job_status=running; activity=applying ;;
+    validating|committing) job_status=running; activity=validating ;;
+    rollback_pending|rolling_back) job_status=running; activity=rolling_back ;;
+    *) job_status=running; activity=validating ;;
   esac
+  job_id="$(lock_owner_field token)"
+  if valid_job_id "$job_id" && lock_is_live && job_load "$job_id"; then
+    case "$JOB_STATE:$JOB_KIND" in
+      starting:check|running:check) job_status=running; activity=checking ;;
+      starting:apply|running:apply)
+        if [ -z "$JOB_TRANSACTION_ID" ] || [ "$JOB_TRANSACTION_ID" != "${J_TRANSACTION_ID:-}" ]; then
+          job_status=running
+          activity=downloading
+        fi
+        ;;
+    esac
+  fi
   quarantine=false
   find "$QUARANTINE_DIR" -type f -name '*.json' 2>/dev/null | grep -q . && quarantine=true
-  printf '{"ok":true,"protocol":2,"current":'; pr_json_string "$current"
+  printf '{"ok":true,"status_schema_version":%s,"protocol":2,"current":' "$UPDATE_STATUS_SCHEMA_VERSION"
+  pr_json_string "$current"
   printf ',"current_channel":'; pr_json_string "$current_channel"
   printf ',"latest":'; pr_json_string "$latest"
-  available=false
-  pr_version_newer "$latest" "$current" 2>/dev/null && available=true
-  printf ',"available":%s,"checked_at":' "$available"; pr_json_string "$checked"
+  printf ',"available":%s,"compatible_release":%s,"current_ahead":%s' \
+    "$available" "$compatible" "$([ "$release_state" = ahead ] && printf true || printf false)"
+  printf ',"release_state":'; pr_json_string "$release_state"
+  printf ',"checked_at":'; pr_json_string "$checked"
   printf ',"auto_update":%s,"auto_schedule":' "$([ "$AUTO_UPDATE" = 1 ] && printf true || printf false)"
   pr_json_string "$AUTO_SCHEDULE"
   printf ',"quarantined":%s,"job":{"status":' "$quarantine"; pr_json_string "$job_status"
   printf ',"stage":'; pr_json_string "$state"
+  printf ',"activity":'; pr_json_string "$activity"
+  printf ',"error_code":'; pr_json_string "$error_code"
+  printf ',"error_class":'; pr_json_string "$error_class"
   printf ',"message":'; pr_json_string "$message"
   printf ',"target":'; pr_json_string "$target"
   printf ',"rollback_status":'; pr_json_string "$rollback"
@@ -1779,6 +1856,8 @@ space_preflight() {
   local asset_kib extraction_kib rollback_kib config_kib metadata_kib evidence_kib
   local required_kib persistent_free_kib temporary_required_kib temporary_free_kib
   local reservation="$TXN_DIR/reservation.json"
+  SPACE_FAILURE_CLASS=preflight
+  SPACE_FAILURE_MESSAGE="could not calculate the transaction storage requirement"
   derive_candidate_owned_paths "$assets" "$manifest" "$TXN_DIR/candidate.paths.list" \
     "$TXN_DIR/candidate.dirs.list" || return 1
   asset_bytes="$(find "$assets" -type f -exec wc -c {} \; 2>/dev/null |
@@ -1806,6 +1885,8 @@ space_preflight() {
   safety_bytes=$((safety_kib * 1024))
   required_bytes=$(((subtotal_kib + safety_kib) * 1024))
   temporary_required_bytes=$(((asset_kib + rollback_kib + config_kib + evidence_kib) * 1024))
+  [ "$required_bytes" -ge "$UPDATE_MIN_PERSISTENT_BYTES" ] || required_bytes="$UPDATE_MIN_PERSISTENT_BYTES"
+  [ "$temporary_required_bytes" -ge "$UPDATE_MIN_TMP_BYTES" ] || temporary_required_bytes="$UPDATE_MIN_TMP_BYTES"
   persistent_free_bytes="$(space_test_override "${VPN_UI_TEST_PERSISTENT_FREE_BYTES:-}" ||
     filesystem_free_bytes "$PERSIST_ROOT" || true)"
   temporary_free_bytes="$(space_test_override "${VPN_UI_TEST_TMP_FREE_BYTES:-}" ||
@@ -1828,11 +1909,17 @@ space_preflight() {
     printf '"metadata_and_manifests_kib":%s,"journal_and_evidence_kib":%s,' "$metadata_kib" "$evidence_kib"
     printf '"safety_margin_bytes":%s,"safety_margin_kib":%s}\n' \
       "$safety_bytes" "$safety_kib"
-  } | atomic_from_stdin "$reservation"
-  [ -n "$persistent_free_bytes" ] &&
-    [ "$persistent_free_bytes" -ge "$required_bytes" ] || return 1
-  [ -n "$temporary_free_bytes" ] &&
-    [ "$temporary_free_bytes" -ge "$temporary_required_bytes" ]
+  } | atomic_from_stdin "$reservation" || return 1
+  if [ -z "$persistent_free_bytes" ] || [ "$persistent_free_bytes" -lt "$required_bytes" ]; then
+    SPACE_FAILURE_CLASS=insufficient_persistent
+    SPACE_FAILURE_MESSAGE="insufficient persistent storage for update and rollback"
+    return 1
+  fi
+  if [ -z "$temporary_free_bytes" ] || [ "$temporary_free_bytes" -lt "$temporary_required_bytes" ]; then
+    SPACE_FAILURE_CLASS=insufficient_tmp
+    SPACE_FAILURE_MESSAGE="insufficient temporary storage for update"
+    return 1
+  fi
 }
 
 validate_asset_set() {
@@ -2300,7 +2387,7 @@ quarantine_exists() {
 
 fail_before_mutation() {
   local code="$1" message="$2"
-  J_ERROR_CLASS=preflight
+  J_ERROR_CLASS="${3:-preflight}"
   J_ERROR_CODE="$code"
   J_ERROR_MESSAGE="$(pr_one_line "$message")"
   J_MUTATION_STARTED=false
@@ -2337,7 +2424,7 @@ apply_verified_assets() {
   validate_asset_set "$assets" "$manifest" ||
     fail_before_mutation 28 "downloaded package or target asset verification failed" || return $?
   space_preflight "$assets" "$manifest" ||
-    fail_before_mutation 26 "calculated transaction reservation exceeds temporary or persistent free space" || return $?
+    fail_before_mutation 26 "$SPACE_FAILURE_MESSAGE" "$SPACE_FAILURE_CLASS" || return $?
   set_state preflight || return 27
   cp "$manifest" "$TXN_DIR/router-release-manifest.json" || return 29
   cp "$signature" "$TXN_DIR/router-release-manifest.json.sig" || return 29
@@ -2591,7 +2678,7 @@ start_worker() {
 }
 
 check_worker() {
-  local token="$1" handshake="${2:-}" work version protocol target checked rc=0
+  local token="$1" handshake="${2:-}" work version protocol target checked outcome=0 state rc=0
   worker_assert "$token" || {
     job_fail "$token" worker_ownership_failed "update worker could not prove lock ownership" || true
     return 76
@@ -2611,13 +2698,27 @@ check_worker() {
   version="$(current_version)"
   protocol="$(source_protocol)"
   [ -n "$protocol" ] || protocol=2
-  if target="$(discover_release "$work" "$version" "$protocol")"; then
-    printf 'Verified stable Router UI target: %s\n' "$target" >> "$LOG_FILE"
+  target="$(discover_release "$work" "$version" "$protocol")" || outcome=$?
+  case "$outcome" in
+    0) state=verified ;;
+    67) state=offline ;;
+    68) state=incompatible ;;
+    69) state=ahead ;;
+    *) state=invalid_metadata ;;
+  esac
+  checked=""
+  if [ "$state" = verified ]; then
     checked="$(pr_read_first "$CACHE_DIR/checked-at")"
-    job_succeed_check "$token" "$target" "$checked" || rc=78
-  else
+  fi
+  if ! write_discovery_status "$state" "$target" "$checked"; then
+    rc=78
+    job_fail "$token" discovery_status_unavailable "could not save the result of the release check" || true
+  elif [ "$state" = offline ] || [ "$state" = invalid_metadata ]; then
     rc=77
     job_fail "$token" discovery_failed "update discovery failed" || true
+  else
+    checked="$(pr_json_get "$DISCOVERY_STATUS" '@.checked_at' '.checked_at // empty')"
+    job_succeed_check "$token" "$target" "$checked" "$state" || rc=78
   fi
   rm -rf "$work"
   trap - EXIT HUP INT TERM
@@ -2626,7 +2727,11 @@ check_worker() {
 }
 
 cached_release_files() {
-  local tag
+  local tag state
+  if [ -s "$DISCOVERY_STATUS" ]; then
+    state="$(pr_json_get "$DISCOVERY_STATUS" '@.state' '.state // empty')"
+    [ "$state" = verified ] || return 1
+  fi
   tag="$(pr_read_first "$CACHE_DIR/resolved-tag")"
   [ -n "$tag" ] || return 1
   printf '%s\n' "$tag"
@@ -2684,7 +2789,12 @@ apply_worker() {
       rc=82
     fi
   else
-    job_fail "$token" "apply_failed_$rc" "update apply failed safely" || true
+    if job_load "$token" && [ -n "$JOB_TRANSACTION_ID" ] &&
+      journal_load "$PERSIST_ROOT/$JOB_TRANSACTION_ID/state.json" && [ -n "$J_ERROR_CODE" ]; then
+      job_fail "$token" "$J_ERROR_CODE" "$J_ERROR_MESSAGE" || true
+    else
+      job_fail "$token" "apply_failed_$rc" "update apply failed safely" || true
+    fi
   fi
   rm -rf "$work"
   trap - EXIT HUP INT TERM

@@ -21,6 +21,29 @@
 			"acl": [ "luci-app-vpn-ui" ]
 		}
 	},
+	"admin/system/support-feedback": {
+		"title": "Support & Feedback",
+		"order": 86,
+		"action": {
+			"type": "view",
+			"path": "system/support-feedback"
+		},
+		"depends": {
+			"acl": [ "luci-app-vpn-ui" ]
+		}
+	},
+	"admin/system/premier-setup": {
+		"title": "Router Setup",
+		"order": 85,
+		"action": {
+			"type": "view",
+			"path": "system/setup"
+		},
+		"depends": {
+			"acl": [ "luci-app-vpn-ui" ],
+			"fs": { "/www/cgi-bin/firstboot-setup": "executable" }
+		}
+	},
 	"admin/update": {
 		"title": "Update",
 		"order": 80,

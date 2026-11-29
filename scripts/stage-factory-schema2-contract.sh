@@ -7,10 +7,11 @@ ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 APP_VERSION="$(sed -n '1p' "$ROOT_DIR/luci-vpn-ui/VERSION" | tr -d '\r\n')"
 RELEASE_DIR="${RELEASE_DIR:-$ROOT_DIR/dist/release-v$APP_VERSION}"
 FACTORY_PRODUCT_VERSION="${FACTORY_PRODUCT_VERSION:-}"
+FACTORY_SEMVER="${FACTORY_SEMVER:-}"
 FACTORY_RELEASE_PUBLISHED_AT="${FACTORY_RELEASE_PUBLISHED_AT:-}"
 FACTORY_REQUIRED_PERSISTENT_BYTES="${FACTORY_REQUIRED_PERSISTENT_BYTES:-2097152}"
 FACTORY_REQUIRED_TMP_BYTES="${FACTORY_REQUIRED_TMP_BYTES:-1131520}"
-FACTORY_MINIMUM_VERSION="${FACTORY_MINIMUM_VERSION:-0.2.0-dev1}"
+FACTORY_MINIMUM_VERSION="${FACTORY_MINIMUM_VERSION:-}"
 USIGN_BIN="${USIGN_BIN:-usign}"
 ROUTER_UI_RELEASE_ROOT="$ROOT_DIR"
 export ROUTER_UI_RELEASE_ROOT
@@ -20,10 +21,29 @@ fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || fail "missing required command: $1"; }
 for tool in awk cp date find grep jq sed sha256sum wc "$USIGN_BIN"; do need "$tool"; done
 
+normalization=
+case "$FACTORY_PRODUCT_VERSION" in
+  0.8.0-dev*)
+    printf '%s' "$FACTORY_PRODUCT_VERSION" | grep -Eq '^0\.8\.0-dev[1-9][0-9]*$' ||
+      fail "invalid Router UI development version"
+    [ "$FACTORY_PRODUCT_VERSION" != "0.8.0-dev1" ] ||
+      fail "dev1 is an archived defect-reproduction fixture"
+    [ "$FACTORY_SEMVER" = "0.8.0-dev.${FACTORY_PRODUCT_VERSION#0.8.0-dev}" ] ||
+      fail "Factory semantic version must explicitly match the Router UI dev number"
+    normalization=explicit-dev-v1
+    FACTORY_MINIMUM_VERSION="${FACTORY_MINIMUM_VERSION:-0.2.0-rc.1}"
+    ;;
+  0.7.11-rc.*)
+    printf '%s' "$FACTORY_PRODUCT_VERSION" | grep -Eq '^0\.7\.11-rc\.[1-9][0-9]*$' ||
+      fail "invalid Router UI RC version"
+    [ -z "$FACTORY_SEMVER" ] || [ "$FACTORY_SEMVER" = "$FACTORY_PRODUCT_VERSION" ] ||
+      fail "Factory RC version must match the Router UI RC version"
+    FACTORY_SEMVER="$FACTORY_PRODUCT_VERSION"
+    FACTORY_MINIMUM_VERSION="${FACTORY_MINIMUM_VERSION:-0.2.0-dev1}"
+    ;;
+  *) fail "unsupported Factory handoff version" ;;
+esac
 [ -d "$RELEASE_DIR" ] || fail "missing release directory: $RELEASE_DIR"
-printf '%s' "$FACTORY_PRODUCT_VERSION" |
-  grep -Eq '^0\.7\.11-rc\.[1-9][0-9]*$' ||
-  fail "FACTORY_PRODUCT_VERSION must be an exact 0.7.11 RC semantic version"
 printf '%s' "$FACTORY_RELEASE_PUBLISHED_AT" |
   grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' ||
   fail "FACTORY_RELEASE_PUBLISHED_AT must be an RFC3339 UTC timestamp"
@@ -141,6 +161,8 @@ jq -n \
 FACTORY_CONTRACT="$RELEASE_DIR/factory-release-contract.json"
 jq -n \
   --arg product_version "$FACTORY_PRODUCT_VERSION" \
+  --arg factory_semver "$FACTORY_SEMVER" \
+  --arg normalization "$normalization" \
   --arg package_release "$PACKAGE_RELEASE" \
   --arg source_commit "$SOURCE_COMMIT" \
   --arg signing_key_id "$RELEASE_KEY_ID" \
@@ -159,7 +181,7 @@ jq -n \
   --argjson required_tmp_free_bytes "$FACTORY_REQUIRED_TMP_BYTES" \
   '{
     schema_version:2,
-    semantic_version:$product_version,
+    semantic_version:$factory_semver,
     product_version:$product_version,
     package_release:$package_release,
     updater_protocol:2,
@@ -170,14 +192,14 @@ jq -n \
     release_manifest_sha256:$release_manifest_sha256,
     signing_key_id:$signing_key_id,
     signing_key_fingerprint:$signing_key_fingerprint,
-    release_channel:"rc",
+    release_channel:(if $normalization == "" then "rc" else "dev" end),
     prerelease:true,
     release_published_at:$release_published_at,
     minimum_factory_version:$minimum_factory_version,
     installation_mode:"factory-image",
     setup_schema_version:1,
     factory_metadata_schema_version:1,
-    supported_upgrade_sources:["0.7.9","0.7.10"],
+    supported_upgrade_sources:(if $normalization == "" then ["0.7.9","0.7.10"] else ["0.7.11"] end),
     required_persistent_free_bytes:$required_persistent_free_bytes,
     required_tmp_free_bytes:$required_tmp_free_bytes,
     openwrt_feed_lock_id:"openwrt-24.10.5-locked-v1",
@@ -191,7 +213,9 @@ jq -n \
       image_package_manifest_digest:$image_package_manifest_digest,
       packages:$packages
     }]
-  }' | jq -S . > "$FACTORY_CONTRACT"
+  } + (if $normalization == "" then {} else {
+    router_version:$product_version, factory_semver:$factory_semver, normalization:$normalization
+  } end)' | jq -S . > "$FACTORY_CONTRACT"
 "$USIGN_BIN" -S -m "$FACTORY_CONTRACT" -s "$SIGNING_KEY" \
   -x "$FACTORY_CONTRACT.sig"
 

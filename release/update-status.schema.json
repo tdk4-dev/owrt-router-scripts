@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Premier Router updater status v1",
+  "type": "object",
+  "required": [
+    "ok",
+    "status_schema_version",
+    "protocol",
+    "current",
+    "current_channel",
+    "latest",
+    "available",
+    "compatible_release",
+    "current_ahead",
+    "release_state",
+    "checked_at",
+    "auto_update",
+    "auto_schedule",
+    "quarantined",
+    "job"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "ok": {
+      "const": true
+    },
+    "status_schema_version": {
+      "const": 1
+    },
+    "protocol": {
+      "const": 2
+    },
+    "current": {
+      "type": "string"
+    },
+    "current_channel": {
+      "type": "string",
+      "enum": [
+        "stable",
+        "candidate"
+      ]
+    },
+    "latest": {
+      "type": "string"
+    },
+    "available": {
+      "type": "boolean"
+    },
+    "compatible_release": {
+      "type": "boolean"
+    },
+    "current_ahead": {
+      "type": "boolean"
+    },
+    "release_state": {
+      "type": "string",
+      "enum": [
+        "unchecked",
+        "offline",
+        "incompatible",
+        "ahead",
+        "invalid_metadata",
+        "available",
+        "current"
+      ]
+    },
+    "checked_at": {
+      "type": "string"
+    },
+    "auto_update": {
+      "type": "boolean"
+    },
+    "auto_schedule": {
+      "type": "string"
+    },
+    "quarantined": {
+      "type": "boolean"
+    },
+    "job": {
+      "type": "object",
+      "required": [
+        "status",
+        "stage",
+        "activity",
+        "error_code",
+        "error_class",
+        "message",
+        "target",
+        "rollback_status",
+        "needs_reboot_validation"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "idle",
+            "running",
+            "failed",
+            "success",
+            "pending_reboot"
+          ]
+        },
+        "stage": {
+          "type": "string"
+        },
+        "activity": {
+          "type": "string",
+          "enum": [
+            "idle",
+            "checking",
+            "downloading",
+            "verifying",
+            "applying",
+            "validating",
+            "rolling_back",
+            "failed",
+            "success",
+            "pending_reboot"
+          ]
+        },
+        "error_code": {
+          "type": "string"
+        },
+        "error_class": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "rollback_status": {
+          "type": "string"
+        },
+        "needs_reboot_validation": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

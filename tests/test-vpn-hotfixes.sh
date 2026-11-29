@@ -69,12 +69,13 @@ printf '%s\n' 0.7.11-rc.24 > "$STATUS_ROOT/usr/share/vpn-ui/version"
 printf "AUTO_UPDATE='0'\nAUTO_SCHEDULE='Sunday 04:17'\n" > "$STATUS_ROOT/etc/vpn-ui-update.conf"
 printf '%s\n' '{"target_version":"0.7.11"}' > \
   "$STATUS_ROOT/etc/premier-router/update-cache/stable-channel.json"
+printf '%s\n' '2026-08-13T09:00:00Z' > "$STATUS_ROOT/etc/premier-router/update-cache/checked-at"
 STATUS_JSON="$(PREMIER_ROUTER_HOST_TEST=1 VPN_UI_ROOT_PREFIX="$STATUS_ROOT" \
   VPN_UI_UPDATE_LIB="$UPDATE_LIB" VPN_UI_UPDATE_SOURCE_ONLY=1 \
   sh -c '. "$1"; status_json' sh "$UPDATER")"
 printf '%s\n' "$STATUS_JSON" | jq -e '
   .current == "0.7.11-rc.24" and .current_channel == "candidate" and
-  .latest == "0.7.11" and .available == true
+  .latest == "0.7.11" and .available == true and .release_state == "available"
 ' >/dev/null
 
 jq -e '

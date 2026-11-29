@@ -4,11 +4,13 @@ umask 077
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 FIRSTBOOT="$ROOT_DIR/image-overlay/www/cgi-bin/firstboot-setup"
+ACCESS="$ROOT_DIR/image-overlay/usr/libexec/premier-router/setup-access.sh"
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/router-ui-firstboot-optional.XXXXXX")"
 cleanup() { rm -rf "$TMP_ROOT"; }
 trap cleanup EXIT INT TERM
 
-FIRSTBOOT_SETUP_LIB_ONLY=1 . "$FIRSTBOOT"
+sed "s|/usr/libexec/premier-router/setup-access.sh|$ACCESS|" "$FIRSTBOOT" > "$TMP_ROOT/firstboot-setup"
+FIRSTBOOT_SETUP_LIB_ONLY=1 . "$TMP_ROOT/firstboot-setup"
 
 # The RD23/package path has no AdGuardHome binary or service. Skipping it must
 # be a true no-op and the complete apply path must still finish.
@@ -17,14 +19,19 @@ adguard_available() { : > "$ADGUARD_PROBE"; return 1; }
 configure_adguard false root secret-password ''
 [ ! -e "$ADGUARD_PROBE" ]
 
-STATE_DIR="$TMP_ROOT/state"
-COMPLETE_FILE="$STATE_DIR/complete"
-APPLY_LOCK="$STATE_DIR/apply.lock"
-PAYLOAD="$TMP_ROOT/payload.json"
-FILTERS_FILE="$TMP_ROOT/filters"
-CONTENT_LENGTH=0
+SETUP_STATE_DIR="$TMP_ROOT/state"
+COMPLETE_FILE="$SETUP_STATE_DIR/complete"
+SETUP_REOPEN_DIR="$TMP_ROOT/reopen"
+mkdir "$SETUP_STATE_DIR"
+: > "$SETUP_STATE_DIR/factory-initial"
+read_body() { :; }
+load_catalog() { :; }
+uci() { :; }
 json_get() {
   case "$1" in
+    '@.catalogVersion') printf '%s\n' 1 ;;
+    '@.language') printf '%s\n' en ;;
+    '@.router.hostname') printf '%s\n' firstboot-test ;;
     '@.account.login') printf '%s\n' root ;;
     '@.account.password'|'@.account.passwordConfirm') printf '%s\n' secret-password ;;
     '@.account.authorizedKeys') printf '\n' ;;
@@ -55,7 +62,7 @@ printf '%s' "$adguard_failure" | grep 'selected but is not installed' >/dev/null
 # Tailscale logs are unique, live only in the declared runtime directory, and
 # are removed before both success and failure return. Registration additionally
 # requires BackendState=Running and a non-empty IPv4 address.
-FIRSTBOOT_SETUP_LIB_ONLY=1 . "$FIRSTBOOT"
+FIRSTBOOT_SETUP_LIB_ONLY=1 . "$TMP_ROOT/firstboot-setup"
 FIRSTBOOT_RUNTIME_DIR="$TMP_ROOT/runtime"
 mkdir -p "$FIRSTBOOT_RUNTIME_DIR"
 uci() { :; }
@@ -95,6 +102,22 @@ tailscale_failure="$(
 printf '%s' "$tailscale_failure" | grep 'tailscale up failed' >/dev/null
 [ -z "$(find "$FIRSTBOOT_RUNTIME_DIR" -type f -name 'firstboot-tailscale-up.*' -print)" ]
 ! grep -R 'tskey-secret-fail' "$FIRSTBOOT_RUNTIME_DIR" >/dev/null 2>&1
+
+# Blank or whitespace-only SSH input in a reopened session preserves keys.
+mkdir "$TMP_ROOT/dropbear"
+printf '%s\n' fixture-key > "$TMP_ROOT/dropbear/authorized_keys"
+sed -e "s|/usr/libexec/premier-router/setup-access.sh|$ACCESS|" \
+  -e "s|/etc/dropbear|$TMP_ROOT/dropbear|g" \
+  -e 's|/etc/init.d/dropbear|true|g' \
+  -e "s|/tmp/firstboot-passwd.log|$TMP_ROOT/passwd.log|" \
+  "$FIRSTBOOT" > "$TMP_ROOT/account"
+(
+  FIRSTBOOT_SETUP_LIB_ONLY=1 . "$TMP_ROOT/account"
+  passwd() { cat >/dev/null; }
+  REOPENING=true
+  configure_account root fixture-password fixture-password "$(printf ' \t\n  ')"
+)
+grep -Fxq fixture-key "$TMP_ROOT/dropbear/authorized_keys"
 
 grep -F 'FIRSTBOOT_SETUP_LIB_ONLY' "$FIRSTBOOT" >/dev/null
 grep -F 'BackendState=Running with a Tailscale IPv4 address' "$FIRSTBOOT" >/dev/null

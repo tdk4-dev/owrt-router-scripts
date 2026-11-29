@@ -4,11 +4,19 @@ set -u
 LAN_IP="10.77.0.1"
 LAN_CIDR="10.77.0.0/24"
 HOSTNAME="openwrt-fin0"
-STATE_DIR="/etc/firstboot-wizard"
-COMPLETE_FILE="$STATE_DIR/complete"
-APPLY_LOCK="$STATE_DIR/apply.lock"
-PAYLOAD="/tmp/firstboot-setup.$$.json"
-FILTERS_FILE="/tmp/firstboot-adguard-filters.$$"
+SETUP_ACCESS_LIB="/usr/libexec/premier-router/setup-access.sh"
+. "$SETUP_ACCESS_LIB"
+COMPLETE_FILE="$SETUP_STATE_DIR/complete"
+SETUP_CATALOG="/www/setup/catalog.json"
+CATALOG_VERSION=1
+REOPEN_TOKEN=
+case "${HTTP_AUTHORIZATION:-}" in
+  'Bearer '*) REOPEN_TOKEN="${HTTP_AUTHORIZATION#Bearer }" ;;
+esac
+REOPENING=false
+PAYLOAD=
+FILTERS_FILE=
+umask 077
 
 json_escape() {
   printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\r//g' | tr '\n' ' '
@@ -26,30 +34,85 @@ header_json() {
 }
 
 fail() {
-  header_json "200 OK"
-  printf '{"ok":false,"errors":['
+  header_json "${2:-200 OK}"
+  printf '{"ok":false,"error":'
+  json_string "${3:-error.generic}"
+  printf ',"errors":['
   json_string "$1"
   printf ']}\n'
   exit 0
 }
 
 ok_status() {
+  local complete=false initial_available=false
+  [ -f "$COMPLETE_FILE" ] && [ ! -L "$COMPLETE_FILE" ] && complete=true
+  setup_initial_open && initial_available=true
   header_json "200 OK"
-  if [ -f "$COMPLETE_FILE" ]; then
-    printf '{"ok":true,"complete":true}\n'
-  else
-    printf '{"ok":true,"complete":false}\n'
-  fi
+  printf '{"ok":true,"complete":%s,"initial_available":%s}\n' "$complete" "$initial_available"
 }
 
 read_body() {
   local len="${CONTENT_LENGTH:-0}"
-  [ "$len" -gt 0 ] 2>/dev/null || return 0
-  dd bs=1 count="$len" 2>/dev/null
+  case "$len" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$len" -ge 2 ] 2>/dev/null && [ "$len" -le 65536 ] 2>/dev/null || return 1
+  dd bs=1 count="$len" 2>/dev/null > "$PAYLOAD" &&
+    [ "$(wc -c < "$PAYLOAD")" -eq "$len" ] &&
+    jsonfilter -i "$PAYLOAD" -e '@' >/dev/null 2>&1
+}
+
+require_setup_access() {
+  if [ -z "$REOPEN_TOKEN" ] && setup_initial_open; then
+    return 0
+  fi
+  setup_reopen_valid "$REOPEN_TOKEN" ||
+    fail "Initial setup is already complete. Open a new setup session from LuCI." "403 Forbidden" "error.setupClosed"
+  REOPENING=true
+}
+
+lock_setup() {
+  setup_reopen_lock || fail "Another setup request is in progress." "409 Conflict" "error.busy"
+  trap 'rm -f "$SETUP_REOPEN_DIR/lock/payload" "$SETUP_REOPEN_DIR/lock/filters"; setup_reopen_unlock' EXIT
+  trap 'exit 1' HUP INT TERM
+}
+
+reopened_router_details() {
+  LAN_IP="$(uci -q get network.lan.ipaddr 2>/dev/null | awk 'NR == 1 { sub(/\/.*/, "", $1); print $1 }')"
+  HOSTNAME="$(uci -q get system.@system[0].hostname 2>/dev/null || true)"
+}
+
+load_catalog() {
+  [ "$(catalog_get '@.schema_version')" = "$CATALOG_VERSION" ] ||
+    fail "Setup catalog is missing or incompatible." "500 Internal Server Error" "error.catalog"
+  TRIM_FIELDS="$(catalog_get '@.normalization.trim_ascii[*]' | tr '\n' ' ')"
+}
+
+catalog_get() {
+  jsonfilter -i "$SETUP_CATALOG" -e "$1" 2>/dev/null
 }
 
 json_get() {
-  jsonfilter -i "$PAYLOAD" -e "$1" 2>/dev/null | sed -n '1p'
+  local field="$1" value
+  value="$(jsonfilter -i "$PAYLOAD" -e "$field" 2>/dev/null)"
+  case " $TRIM_FIELDS " in
+    *" ${field#@.} "*)
+      value="$(printf '%s' "$value" | LC_ALL=C awk '
+        NR > 1 { value = value "\n" }
+        { value = value $0 }
+        END { sub(/^[[:space:]]+/, "", value); sub(/[[:space:]]+$/, "", value); printf "%s", value }
+      ')"
+      ;;
+  esac
+  printf '%s' "$value"
+}
+
+wizard_language() {
+  local saved
+  saved="$(uci -q get luci.main.lang 2>/dev/null || true)"
+  case "$saved" in ru|en) printf '%s' "$saved"; return 0 ;; esac
+  case "${HTTP_ACCEPT_LANGUAGE:-}" in
+    [Rr][Uu]|[Rr][Uu]-*|[Rr][Uu],*|[Rr][Uu]\;*) printf ru ;;
+    *) printf en ;;
+  esac
 }
 
 json_list() {
@@ -68,36 +131,28 @@ adguard_available() {
 }
 
 bootstrap() {
-  local adguard_available_json=false
-  adguard_available && adguard_available_json=true
+  local adguard_available_json=false vpn_default=true
+  if [ "$REOPENING" = true ]; then
+    reopened_router_details
+    vpn_default=false
+  elif adguard_available; then
+    adguard_available_json=true
+  fi
   header_json "200 OK"
-  cat <<'EOF' | sed 's/"adguard":{/"adguard":{"available":'"$adguard_available_json"',/'
-{"ok":true,"data":{"router":{"hostname":"openwrt-fin0","lanIp":"10.77.0.1","firmware":"OpenWrt 24.10.5 x86/64","luciPath":"/cgi-bin/luci/"},"defaults":{"accountLogin":"root","vpnEnabled":true,"tailscaleEnabled":false,"tailscaleLoginServer":"https://headscale.example.com"},"adguard":{"source":"bundled AdGuard hostlists plus openwrt-fin0 defaults","filters":[{"id":"registry-1hosts-lite","name":"1Hosts (Lite)","url":"https://adguardteam.github.io/HostlistsRegistry/assets/filter_24.txt","category":"General","enabled":false},{"id":"registry-1hosts-mini","name":"1Hosts (mini)","url":"https://adguardteam.github.io/HostlistsRegistry/assets/filter_38.txt","category":"General","enabled":false},{"id":"1","name":"AdGuard DNS filter","url":"https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt","category":"General","enabled":true},{"id":"1779019548","name":"AdGuard DNS Popup Hosts filter","url":"https://adguardteam.github.io/HostlistsRegistry/assets/filter_59.txt","category":"General","enabled":true},{"id":"registry-awavenue","name":"AWAvenue Ads Rule","url":"https://adguardteam.github.io/HostlistsRegistry/assets/filter_53.txt","category":"General","enabled":false},{"id":"registry-dan-pollock","name":"Dan Pollock's List","url":"https://adguardteam.github.io/HostlistsRegistry/assets/filter_4.txt","category":"General","enabled":false},{"id":"registry-hagezi-normal","name":"HaGeZi's Normal Blocklist","url":"https://adguardteam.github.io/HostlistsRegistry/assets/filter_34.txt","category":"General","enabled":false},{"id":"registry-hagezi-pro","name":"HaGeZi's Pro Blocklist","url":"https://adguardteam.github.io/HostlistsRegistry/assets/filter_48.txt","category":"General","enabled":false},{"id":"registry-hagezi-pro-plus","name":"HaGeZi's Pro++ Blocklist","url":"https://adguardteam.github.io/HostlistsRegistry/assets/filter_50.txt","category":"General","enabled":false},{"id":"1779019549","name":"HaGeZi's Ultimate Blocklist","url":"https://adguardteam.github.io/HostlistsRegistry/assets/filter_49.txt","category":"General","enabled":true},{"id":"registry-oisd-small","name":"OISD Blocklist Small","url":"https://adguardteam.github.io/HostlistsRegistry/assets/filter_27.txt","category":"General","enabled":false},{"id":"registry-oisd-big","name":"OISD Blocklist Big","url":"https://adguardteam.github.io/HostlistsRegistry/assets/filter_5.txt","category":"General","enabled":false},{"id":"registry-peter-lowe","name":"Peter Lowe's Blocklist","url":"https://adguardteam.github.io/HostlistsRegistry/assets/filter_3.txt","category":"General","enabled":false},{"id":"registry-steven-black","name":"Steven Black's List","url":"https://adguardteam.github.io/HostlistsRegistry/assets/filter_33.txt","category":"General","enabled":false},{"id":"registry-dandelion-push","name":"Dandelion Sprout's Anti Push Notifications","url":"https://adguardteam.github.io/HostlistsRegistry/assets/filter_39.txt","category":"Other","enabled":false},{"id":"registry-dandelion-game","name":"Dandelion Sprout's Game Console Adblock List","url":"https://adguardteam.github.io/HostlistsRegistry/assets/filter_6.txt","category":"Other","enabled":false},{"id":"registry-hagezi-allow-referral","name":"HaGeZi's Allowlist Referral","url":"https://adguardteam.github.io/HostlistsRegistry/assets/filter_61.txt","category":"Other","enabled":false},{"id":"2","name":"AdAway Default Blocklist","url":"https://adguardteam.github.io/HostlistsRegistry/assets/filter_2.txt","category":"Other","enabled":true}]},"lastApply":null}}
-EOF
+  printf '{"ok":true,"data":{"reopened":%s,"language":%s,"router":{"hostname":%s,"lanIp":%s,"firmware":"OpenWrt","luciPath":"/cgi-bin/luci/"},"defaults":{"accountLogin":"root","vpnEnabled":%s,"tailscaleEnabled":false,"tailscaleLoginServer":"https://headscale.example.com"},"adguard":{"available":%s},"wifiBands":%s}}\n' \
+    "$REOPENING" "$(json_string "$(wizard_language)")" "$(json_string "$HOSTNAME")" "$(json_string "$LAN_IP")" "$vpn_default" "$adguard_available_json" "$(wifi_bands_json)"
 }
 
 filter_meta() {
-  case "$1" in
-    registry-1hosts-lite) printf '%s\t%s\t%s\n' 2400 "https://adguardteam.github.io/HostlistsRegistry/assets/filter_24.txt" "1Hosts (Lite)" ;;
-    registry-1hosts-mini) printf '%s\t%s\t%s\n' 3800 "https://adguardteam.github.io/HostlistsRegistry/assets/filter_38.txt" "1Hosts (mini)" ;;
-    1) printf '%s\t%s\t%s\n' 1 "https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt" "AdGuard DNS filter" ;;
-    1779019548) printf '%s\t%s\t%s\n' 1779019548 "https://adguardteam.github.io/HostlistsRegistry/assets/filter_59.txt" "AdGuard DNS Popup Hosts filter" ;;
-    registry-awavenue) printf '%s\t%s\t%s\n' 5300 "https://adguardteam.github.io/HostlistsRegistry/assets/filter_53.txt" "AWAvenue Ads Rule" ;;
-    registry-dan-pollock) printf '%s\t%s\t%s\n' 400 "https://adguardteam.github.io/HostlistsRegistry/assets/filter_4.txt" "Dan Pollock's List" ;;
-    registry-hagezi-normal) printf '%s\t%s\t%s\n' 3400 "https://adguardteam.github.io/HostlistsRegistry/assets/filter_34.txt" "HaGeZi's Normal Blocklist" ;;
-    registry-hagezi-pro) printf '%s\t%s\t%s\n' 4800 "https://adguardteam.github.io/HostlistsRegistry/assets/filter_48.txt" "HaGeZi's Pro Blocklist" ;;
-    registry-hagezi-pro-plus) printf '%s\t%s\t%s\n' 5000 "https://adguardteam.github.io/HostlistsRegistry/assets/filter_50.txt" "HaGeZi's Pro++ Blocklist" ;;
-    1779019549) printf '%s\t%s\t%s\n' 1779019549 "https://adguardteam.github.io/HostlistsRegistry/assets/filter_49.txt" "HaGeZi's Ultimate Blocklist" ;;
-    registry-oisd-small) printf '%s\t%s\t%s\n' 2700 "https://adguardteam.github.io/HostlistsRegistry/assets/filter_27.txt" "OISD Blocklist Small" ;;
-    registry-oisd-big) printf '%s\t%s\t%s\n' 500 "https://adguardteam.github.io/HostlistsRegistry/assets/filter_5.txt" "OISD Blocklist Big" ;;
-    registry-peter-lowe) printf '%s\t%s\t%s\n' 300 "https://adguardteam.github.io/HostlistsRegistry/assets/filter_3.txt" "Peter Lowe's Blocklist" ;;
-    registry-steven-black) printf '%s\t%s\t%s\n' 3300 "https://adguardteam.github.io/HostlistsRegistry/assets/filter_33.txt" "Steven Black's List" ;;
-    registry-dandelion-push) printf '%s\t%s\t%s\n' 3900 "https://adguardteam.github.io/HostlistsRegistry/assets/filter_39.txt" "Dandelion Sprout's Anti Push Notifications" ;;
-    registry-dandelion-game) printf '%s\t%s\t%s\n' 600 "https://adguardteam.github.io/HostlistsRegistry/assets/filter_6.txt" "Dandelion Sprout's Game Console Adblock List" ;;
-    registry-hagezi-allow-referral) printf '%s\t%s\t%s\n' 6100 "https://adguardteam.github.io/HostlistsRegistry/assets/filter_61.txt" "HaGeZi's Allowlist Referral" ;;
-    2) printf '%s\t%s\t%s\n' 2 "https://adguardteam.github.io/HostlistsRegistry/assets/filter_2.txt" "AdAway Default Blocklist" ;;
-    *) return 1 ;;
-  esac
+  local id="$1" selector service_id url name
+  case "$id" in ''|*[!a-zA-Z0-9-]*) return 1 ;; esac
+  selector="@.adguard_filters[@.id='$id']"
+  service_id="$(catalog_get "$selector.service_id")"
+  [ -n "$service_id" ] || return 1
+  url="$(catalog_get "$selector.url")"
+  name="$(catalog_get "$selector.name")"
+  [ -n "$url" ] && [ -n "$name" ] || return 1
+  printf '%s\t%s\t%s\n' "$service_id" "$url" "$name"
 }
 
 write_selected_filters_yaml() {
@@ -116,9 +171,118 @@ write_selected_filters_yaml() {
   done < "$FILTERS_FILE"
 }
 
+# The original 0.8 wizard detected radios by band. Reuse that selection,
+# and validate the realm of channels and security modes against the catalog.
+wifi_device_for_band() {
+  local wanted="$1"
+  local device band hwmode
+  for device in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([^.=]*\)=wifi-device$/\1/p"); do
+    band="$(uci -q get "wireless.$device.band" || true)"
+    hwmode="$(uci -q get "wireless.$device.hwmode" || true)"
+    if [ -z "$band" ]; then
+      case "$hwmode" in
+        *a*) band="5g" ;;
+        *) band="2g" ;;
+      esac
+    fi
+    [ "$band" = "$wanted" ] && {
+      printf '%s\n' "$device"
+      return 0
+    }
+  done
+  return 1
+}
+
+wifi_bands_json() {
+  local band comma=
+  printf '['
+  for band in 2g 5g; do
+    if wifi_device_for_band "$band" >/dev/null; then
+      printf '%s"%s"' "$comma" "$band"
+      comma=,
+    fi
+  done
+  printf ']'
+}
+
+catalog_has() {
+  catalog_get "$1" | grep -Fxq -- "$2"
+}
+
+plan_wifi() {
+  WIFI_SSID="$(json_get '@.wifi.ssid')"
+  WIFI_SECURITY="$(json_get '@.wifi.security')"
+  WIFI_PASSWORD="$(json_get '@.wifi.password')"
+  WIFI_COUNTRY="$(json_get '@.wifi.country' | LC_ALL=C tr 'a-z' 'A-Z')"
+  WIFI_HIDDEN="$(bool_true "$(json_get '@.wifi.hidden')" && printf 1 || printf 0)"
+  WIFI_ISOLATE="$(bool_true "$(json_get '@.wifi.isolate')" && printf 1 || printf 0)"
+  WIFI_DEVICE_2G=
+  WIFI_DEVICE_5G=
+  [ -n "$WIFI_SSID" ] && [ "$(printf '%s' "$WIFI_SSID" | wc -c)" -le 32 ] ||
+    fail "Invalid Wi-Fi network name." "400 Bad Request" "error.wifiSsid"
+  catalog_has '@.wifi.security[*]' "$WIFI_SECURITY" ||
+    fail "Invalid Wi-Fi security mode." "400 Bad Request" "error.wifiOptions"
+  if [ "$WIFI_SECURITY" != none ]; then
+    local bytes
+    bytes="$(printf '%s' "$WIFI_PASSWORD" | wc -c)"
+    [ "$bytes" -ge 8 ] && [ "$bytes" -le 63 ] ||
+      fail "Invalid Wi-Fi password length." "400 Bad Request" "error.wifiPassword"
+  fi
+  printf '%s\n' "$WIFI_COUNTRY" | grep -Eq '^[A-Z]{2}$' ||
+    fail "Invalid Wi-Fi country code." "400 Bad Request" "error.wifiCountry"
+  if bool_true "$(json_get '@.wifi.enable2g')"; then
+    WIFI_DEVICE_2G="$(wifi_device_for_band 2g)" &&
+      WIFI_CHANNEL_2G="$(json_get '@.wifi.channel2g')" &&
+      catalog_has '@.wifi.channels["2g"][*]' "$WIFI_CHANNEL_2G" ||
+      fail "Invalid 2.4 GHz selection." "400 Bad Request" "error.wifiOptions"
+  fi
+  if bool_true "$(json_get '@.wifi.enable5g')"; then
+    WIFI_DEVICE_5G="$(wifi_device_for_band 5g)" &&
+      WIFI_CHANNEL_5G="$(json_get '@.wifi.channel5g')" &&
+      catalog_has '@.wifi.channels["5g"][*]' "$WIFI_CHANNEL_5G" ||
+      fail "Invalid 5 GHz selection." "400 Bad Request" "error.wifiOptions"
+  fi
+  [ -n "$WIFI_DEVICE_2G$WIFI_DEVICE_5G" ] ||
+    fail "Select at least one detected radio." "400 Bad Request" "error.wifiOptions"
+}
+
+configure_wifi_band() {
+  local section="firstboot_$1" device="$2" channel="$3" factory_iface
+  for factory_iface in $(uci show wireless 2>/dev/null |
+    sed -n 's/^wireless\.\(default_[[:alnum:]_]*\)=wifi-iface$/\1/p'); do
+    if [ "$(uci -q get "wireless.$factory_iface.device")" = "$device" ]; then
+      uci set "wireless.$factory_iface.disabled=1" || return 1
+    fi
+  done
+  uci -q delete "wireless.$section" || true
+  uci set "wireless.$device.disabled=0" &&
+    uci set "wireless.$device.country=$WIFI_COUNTRY" &&
+    uci set "wireless.$device.channel=$channel" &&
+    uci set "wireless.$section=wifi-iface" &&
+    uci set "wireless.$section.device=$device" &&
+    uci set "wireless.$section.mode=ap" &&
+    uci set "wireless.$section.network=lan" &&
+    uci set "wireless.$section.ssid=$WIFI_SSID" &&
+    uci set "wireless.$section.encryption=$WIFI_SECURITY" &&
+    uci set "wireless.$section.hidden=$WIFI_HIDDEN" &&
+    uci set "wireless.$section.isolate=$WIFI_ISOLATE" || return 1
+  [ "$WIFI_SECURITY" = none ] || uci set "wireless.$section.key=$WIFI_PASSWORD"
+}
+
+configure_wifi() {
+  if { [ -z "$WIFI_DEVICE_2G" ] || configure_wifi_band 2g "$WIFI_DEVICE_2G" "$WIFI_CHANNEL_2G"; } &&
+    { [ -z "$WIFI_DEVICE_5G" ] || configure_wifi_band 5g "$WIFI_DEVICE_5G" "$WIFI_CHANNEL_5G"; } &&
+    uci commit wireless; then
+    wifi reload >/dev/null 2>&1 && return 0
+  else
+    uci revert wireless || true
+  fi
+  fail "Could not apply Wi-Fi settings." "500 Internal Server Error" "error.wifiApply"
+}
+
 configure_network() {
-  uci set system.@system[0].hostname="$HOSTNAME" 2>/dev/null || true
-  uci commit system 2>/dev/null || true
+  uci set "system.@system[0].hostname=$HOSTNAME" && uci commit system ||
+    fail "Could not save the router name." "500 Internal Server Error" "error.networkWrite"
   hostname "$HOSTNAME" 2>/dev/null || true
 
   uci set network.lan.ipaddr="$LAN_IP"
@@ -144,15 +308,20 @@ configure_account() {
   local confirm="$3"
   local keys="$4"
 
-  [ "$login" = "root" ] || fail "This image supports root SSH login only."
-  [ "${#password}" -ge 8 ] || fail "SSH password must be at least 8 characters."
-  [ "$password" = "$confirm" ] || fail "Password confirmation does not match."
+  [ "$login" = "root" ] || fail "This image supports root SSH login only." "200 OK" "error.loginInvalid"
+  [ "$(printf '%s' "$password" | LC_ALL=C tr -d '\200-\277' | wc -c)" -ge 8 ] ||
+    fail "SSH password must be at least 8 characters." "200 OK" "error.passwordTooShort"
+  [ "$(printf '%s' "$password" | tr -d '\r\n')" = "$password" ] ||
+    fail "Invalid setup request." "400 Bad Request" "error.invalidRequest"
+  [ "$password" = "$confirm" ] || fail "Password confirmation does not match." "200 OK" "error.passwordMismatch"
   printf '%s\n%s\n' "$password" "$password" | passwd root >/tmp/firstboot-passwd.log 2>&1 ||
-    fail "Could not set root password."
+    fail "Could not set root password." "200 OK" "error.passwordWrite"
 
   mkdir -p /etc/dropbear
-  printf '%s\n' "$keys" | awk 'NF { print }' > /etc/dropbear/authorized_keys
-  chmod 600 /etc/dropbear/authorized_keys
+  if [ "$REOPENING" = false ] || printf '%s\n' "$keys" | grep -q '[^[:space:]]'; then
+    printf '%s\n' "$keys" | awk 'NF { print }' > /etc/dropbear/authorized_keys &&
+      chmod 600 /etc/dropbear/authorized_keys || fail "Could not save SSH keys." "200 OK" "error.keysWrite"
+  fi
   /etc/init.d/dropbear enable >/dev/null 2>&1 || true
   /etc/init.d/dropbear restart >/dev/null 2>&1 || true
 }
@@ -174,7 +343,7 @@ rewrite_adguard_filters() {
 
   write_selected_filters_yaml "$selected" > "$yaml" || {
     rm -f "$yaml" "$FILTERS_FILE"
-    fail "Select at least one AdGuard blocklist."
+    fail "Select at least one AdGuard blocklist." "200 OK" "error.filterRequired"
   }
   awk -v filters="$yaml" '
     /^querylog:/ {
@@ -201,7 +370,7 @@ rewrite_adguard_filters() {
     }
     /^whitelist_filters:/ { skip = 0 }
     !skip { print }
-  ' /etc/adguardhome.yaml > "$out" || fail "Could not rewrite AdGuard filters."
+  ' /etc/adguardhome.yaml > "$out" || fail "Could not rewrite AdGuard filters." "200 OK" "error.adguardFilters"
   mv "$out" /etc/adguardhome.yaml
   rm -f "$yaml" "$FILTERS_FILE"
 }
@@ -216,7 +385,7 @@ configure_adguard() {
   if ! bool_true "$enabled"; then
     return 0
   fi
-  adguard_available || fail "AdGuardHome was selected but is not installed on this router."
+  adguard_available || fail "AdGuardHome was selected but is not installed on this router." "200 OK" "error.adguardMissing"
 
   /etc/init.d/adguardhome stop >/dev/null 2>&1 || true
   [ -f /etc/adguardhome.yaml ] && cp /etc/adguardhome.yaml "/etc/adguardhome.yaml.bak.firstboot.$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
@@ -224,22 +393,22 @@ configure_adguard() {
 
   /etc/init.d/adguardhome enable >/dev/null 2>&1 || true
   /etc/init.d/adguardhome start >/dev/null 2>&1 || true
-  wait_http "http://127.0.0.1:3000/" || fail "AdGuardHome setup UI did not start."
+  wait_http "http://127.0.0.1:3000/" || fail "AdGuardHome setup UI did not start." "200 OK" "error.adguardStart"
 
   user_json="$(json_escape "$user")"
   password_json="$(json_escape "$password")"
   payload="{\"web\":{\"ip\":\"0.0.0.0\",\"port\":3000},\"dns\":{\"ip\":\"0.0.0.0\",\"port\":5353},\"username\":\"$user_json\",\"password\":\"$password_json\"}"
   curl -fsS -X POST -H 'Content-Type: application/json' --data "$payload" \
     http://127.0.0.1:3000/control/install/configure >/tmp/firstboot-adguard-install.log 2>&1 ||
-    fail "AdGuardHome install API failed."
+    fail "AdGuardHome install API failed." "200 OK" "error.adguardConfigure"
 
   sleep 2
   /etc/init.d/adguardhome stop >/dev/null 2>&1 || true
-  [ -f /etc/adguardhome.yaml ] || fail "AdGuardHome did not write a config."
+  [ -f /etc/adguardhome.yaml ] || fail "AdGuardHome did not write a config." "200 OK" "error.adguardConfigure"
   rewrite_adguard_filters "$selected"
   chmod 600 /etc/adguardhome.yaml
   AdGuardHome --check-config -c /etc/adguardhome.yaml -w /var/lib/adguardhome >/tmp/firstboot-adguard-check.log 2>&1 ||
-    fail "AdGuardHome config validation failed."
+    fail "AdGuardHome config validation failed." "200 OK" "error.adguardValidation"
 
   uci set dhcp.@dnsmasq[0].noresolv="1"
   uci -q delete dhcp.@dnsmasq[0].server
@@ -268,11 +437,11 @@ EOF
 
 write_xray_transparent_init() {
   [ -f /etc/init.d/xray-transparent ] && [ ! -L /etc/init.d/xray-transparent ] ||
-    fail "The packaged transparent-proxy service is missing or unsafe."
+    fail "The packaged transparent-proxy service is missing or unsafe." "200 OK" "error.xrayService"
   chmod 755 /etc/init.d/xray-transparent ||
-    fail "Could not make the packaged transparent-proxy service executable."
+    fail "Could not make the packaged transparent-proxy service executable." "200 OK" "error.xrayService"
   sh -n /etc/init.d/xray-transparent ||
-    fail "The packaged transparent-proxy service failed syntax validation."
+    fail "The packaged transparent-proxy service failed syntax validation." "200 OK" "error.xrayService"
 }
 
 configure_xray_service() {
@@ -297,30 +466,30 @@ configure_vpn() {
   /usr/sbin/vpn-ui init >/tmp/firstboot-vpn-init.log 2>&1 || true
 
   if bool_true "$enabled"; then
-    case "$vpn_url" in vless://*|https://*) ;; *) fail "A VLESS link or HTTPS subscription link is required when VPN is enabled." ;; esac
+    case "$vpn_url" in vless://*|https://*) ;; *) fail "A VLESS link or HTTPS subscription link is required when VPN is enabled." "200 OK" "error.vpnLink" ;; esac
     add_result="/tmp/firstboot-vpn-add.json"
     case "$vpn_url" in
       vless://*)
         /usr/sbin/vpn-ui add "$vpn_url" >"$add_result" 2>&1
-        grep -q '"ok":true' "$add_result" || fail "Could not add VLESS profile: $(jsonfilter -i "$add_result" -e '@.error' 2>/dev/null)"
+        grep -q '"ok":true' "$add_result" || fail "Could not add VLESS profile." "200 OK" "error.vpnProfile"
         id="$(jsonfilter -i "$add_result" -e '@.profile.id' 2>/dev/null)"
         ;;
       https://*)
         /usr/sbin/vpn-ui subscription-add "$vpn_url" >"$add_result" 2>&1
-        grep -q '"ok":true' "$add_result" || fail "Could not import subscription: $(jsonfilter -i "$add_result" -e '@.error' 2>/dev/null)"
+        grep -q '"ok":true' "$add_result" || fail "Could not import subscription." "200 OK" "error.vpnProfile"
         id="$(jsonfilter -i "$add_result" -e '@.selected' 2>/dev/null)"
         ;;
     esac
-    [ -n "$id" ] || fail "VPN profile import did not return an ID."
+    [ -n "$id" ] || fail "VPN profile import did not return an ID." "200 OK" "error.vpnProfile"
     select_result="/tmp/firstboot-vpn-select.json"
     /usr/sbin/vpn-ui select "$id" >"$select_result" 2>&1
-    grep -q '"ok":true' "$select_result" || fail "Could not select the VLESS profile: $(jsonfilter -i "$select_result" -e '@.error' 2>/dev/null)"
+    grep -q '"ok":true' "$select_result" || fail "Could not select the VLESS profile." "200 OK" "error.vpnSelect"
     /usr/sbin/vpn-ui xray on >"$select_result" 2>&1
-    grep -q '"ok":true' "$select_result" || fail "Could not enable Xray and transparent proxying: $(jsonfilter -i "$select_result" -e '@.error' 2>/dev/null)"
+    grep -q '"ok":true' "$select_result" || fail "Could not enable Xray and transparent proxying." "200 OK" "error.vpnEnable"
   else
     select_result="/tmp/firstboot-vpn-disable.json"
     /usr/sbin/vpn-ui xray off >"$select_result" 2>&1
-    grep -q '"ok":true' "$select_result" || fail "Could not keep Xray and transparent proxying disabled: $(jsonfilter -i "$select_result" -e '@.error' 2>/dev/null)"
+    grep -q '"ok":true' "$select_result" || fail "Could not keep Xray and transparent proxying disabled." "200 OK" "error.vpnDisable"
   fi
 }
 
@@ -336,8 +505,8 @@ configure_tailscale() {
     return 0
   fi
 
-  case "$login_server" in https://*) ;; *) fail "Tailscale or Headscale URL must use HTTPS." ;; esac
-  [ -n "$auth_key" ] || fail "Tailscale preauth key is required."
+  case "$login_server" in https://*) ;; *) fail "Tailscale or Headscale URL must use HTTPS." "200 OK" "error.tailscaleUrl" ;; esac
+  [ -n "$auth_key" ] || fail "Tailscale preauth key is required." "200 OK" "error.tailscaleKey"
 
   uci -q get 'tailscale.@settings[0]' >/dev/null 2>&1 || uci add tailscale settings >/dev/null
   uci set 'tailscale.@settings[0].log_stderr=1'
@@ -360,12 +529,12 @@ configure_tailscale() {
   if ! tailscale up "$@" >"$log" 2>&1; then
     tailscale up --reset "$@" >"$log" 2>&1 || {
       rm -f "$log"
-      fail "tailscale up failed."
+      fail "tailscale up failed." "200 OK" "error.tailscaleConnect"
     }
   fi
   rm -f "$log"
   verify_tailscale_registration ||
-    fail "Tailscale accepted the command but did not reach BackendState=Running with a Tailscale IPv4 address."
+    fail "Tailscale accepted the command but did not reach BackendState=Running with a Tailscale IPv4 address." "200 OK" "error.tailscaleRegistration"
 }
 
 verify_tailscale_registration() {
@@ -381,25 +550,29 @@ verify_tailscale_registration() {
 }
 
 apply_setup() {
-  local login password confirm keys vpn_enabled vless adguard_enabled selected tailscale_enabled tailscale_url tailscale_key now
+  local login password confirm keys language wifi_enabled vpn_enabled vless adguard_enabled selected tailscale_enabled tailscale_url tailscale_key now
 
-  if [ -e "$STATE_DIR/package-install" ] || [ -L "$STATE_DIR/package-install" ]; then
-    fail "Package installations use authenticated LuCI: Network > VPN Panel."
+  if [ -z "$REOPEN_TOKEN" ]; then
+    require_setup_access
   fi
-  mkdir -p "$STATE_DIR" || fail "Could not initialize first-boot setup state."
-  [ ! -f "$COMPLETE_FILE" ] ||
-    fail "Initial setup is already complete. Sign in to LuCI to make changes."
-  mkdir "$APPLY_LOCK" 2>/dev/null ||
-    fail "Initial setup is already complete or another setup request is in progress."
-  trap 'rm -f "$PAYLOAD" "$FILTERS_FILE"; rmdir "$APPLY_LOCK" 2>/dev/null || true' EXIT
-  [ ! -f "$COMPLETE_FILE" ] ||
-    fail "Initial setup is already complete. Sign in to LuCI to make changes."
-
-  read_body > "$PAYLOAD"
+  lock_setup
+  require_setup_access
+  PAYLOAD="$SETUP_REOPEN_DIR/lock/payload"
+  FILTERS_FILE="$SETUP_REOPEN_DIR/lock/filters"
+  read_body || fail "Invalid setup request." "400 Bad Request" "error.invalidRequest"
+  load_catalog
+  [ "$(json_get '@.catalogVersion')" = "$CATALOG_VERSION" ] ||
+    fail "Setup catalog is missing or incompatible." "400 Bad Request" "error.catalog"
+  language="$(json_get '@.language')"
+  case "$language" in
+    ru|en) ;;
+    *) fail "Select Russian or English." "400 Bad Request" "error.languageInvalid" ;;
+  esac
   login="$(json_get '@.account.login')"
   password="$(json_get '@.account.password')"
   confirm="$(json_get '@.account.passwordConfirm')"
   keys="$(json_get '@.account.authorizedKeys')"
+  wifi_enabled="$(json_get '@.wifi.enabled')"
   vpn_enabled="$(json_get '@.vpn.enabled')"
   vless="$(json_get '@.vpn.vlessUrl')"
   adguard_enabled="$(json_get '@.adguard.enabled')"
@@ -408,28 +581,76 @@ apply_setup() {
   tailscale_url="$(json_get '@.tailscale.loginServer')"
   tailscale_key="$(json_get '@.tailscale.authKey')"
 
-  configure_account "$login" "$password" "$confirm" "$keys"
-  configure_network
-  configure_adguard "$adguard_enabled" "$login" "$password" "$selected"
-  configure_vpn "$vpn_enabled" "$vless"
-  configure_tailscale "$tailscale_enabled" "$tailscale_url" "$tailscale_key"
+  if [ "$REOPENING" = true ]; then
+    # The lock serializes issuance, validation and consumption. Keep the
+    # completion marker intact even if a reopened submission fails.
+    rm -f "$SETUP_REOPEN_DIR/grant" || fail "Could not consume the setup session." "500 Internal Server Error" "error.setupClosed"
+    reopened_router_details
+    if bool_true "$wifi_enabled" || bool_true "$vpn_enabled" ||
+      bool_true "$adguard_enabled" || bool_true "$tailscale_enabled"; then
+      fail "Configure existing services from their LuCI panels." "400 Bad Request" "error.reopenSettings"
+    fi
+  else
+    HOSTNAME="$(json_get '@.router.hostname')"
+    [ "${#HOSTNAME}" -le 63 ] && printf '%s\n' "$HOSTNAME" |
+      LC_ALL=C grep -Eq '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$' ||
+      fail "Invalid router hostname." "400 Bad Request" "error.hostname"
+    if bool_true "$wifi_enabled"; then
+      plan_wifi
+    fi
+  fi
 
-  touch "$COMPLETE_FILE"
-  /etc/init.d/firewall restart >/dev/null 2>&1 || true
+  configure_account "$login" "$password" "$confirm" "$keys"
+  if [ "$REOPENING" = false ]; then
+    configure_network
+    if bool_true "$wifi_enabled"; then
+      configure_wifi
+    fi
+    configure_adguard "$adguard_enabled" "$login" "$password" "$selected"
+    configure_vpn "$vpn_enabled" "$vless"
+    configure_tailscale "$tailscale_enabled" "$tailscale_url" "$tailscale_key"
+    uci set "luci.main.lang=$language" && uci commit luci ||
+      fail "Could not save interface language." "200 OK" "error.languageWrite"
+    touch "$COMPLETE_FILE" || fail "Could not record setup completion." "500 Internal Server Error" "error.completeWrite"
+    /etc/init.d/firewall restart >/dev/null 2>&1 || true
+  fi
 
   now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   header_json "200 OK"
-  cat <<EOF
-{"ok":true,"data":{"id":"firstboot-$now","appliedAt":"$now","preview":{"router":{"lanIp":"$LAN_IP","luciUrl":"http://$LAN_IP/cgi-bin/luci/","vpnUrl":"http://$LAN_IP/cgi-bin/luci/admin/network/vpn"},"vpn":{"enabled":$(bool_true "$vpn_enabled" && printf true || printf false)},"adguard":{"enabled":$(bool_true "$adguard_enabled" && printf true || printf false),"available":$(adguard_available && printf true || printf false)},"tailscale":{"enabled":$(bool_true "$tailscale_enabled" && printf true || printf false)}},"phases":["Set root account and SSH keys","Configure LAN on $LAN_IP","Configure or skip optional AdGuardHome","Configure VPN panel and Xray","Configure Tailscale and verify registration if requested","Mark first-boot setup complete"]}}
-EOF
+  printf '{"ok":true,"data":{"id":"firstboot-%s","appliedAt":"%s","preview":{"router":{"lanIp":%s,"luciUrl":"/cgi-bin/luci/","vpnUrl":"/cgi-bin/luci/admin/network/vpn"},' \
+    "$now" "$now" "$(json_string "$LAN_IP")"
+  printf '"vpn":{"enabled":%s},"adguard":{"enabled":%s,"available":%s},"tailscale":{"enabled":%s}},"phases":[' \
+    "$(bool_true "$vpn_enabled" && printf true || printf false)" \
+    "$(bool_true "$adguard_enabled" && printf true || printf false)" \
+    "$(adguard_available && printf true || printf false)" \
+    "$(bool_true "$tailscale_enabled" && printf true || printf false)"
+  if [ "$REOPENING" = false ]; then
+    printf '%s' '"phase.account","phase.network","phase.wifi","phase.adguard","phase.vpn","phase.tailscale","phase.complete"'
+  else
+    printf '%s' '"phase.accountUpdate"'
+  fi
+  printf ']}}\n'
 }
 
 if [ "${FIRSTBOOT_SETUP_LIB_ONLY:-0}" != "1" ]; then
   action="$(printf '%s' "${QUERY_STRING:-}" | sed -n 's/.*action=\([^&]*\).*/\1/p')"
   case "${action:-status}" in
     status) ok_status ;;
-    bootstrap) bootstrap ;;
-    apply) apply_setup ;;
-    *) fail "Unknown setup action." ;;
+    bootstrap)
+      if [ -n "$REOPEN_TOKEN" ]; then
+        lock_setup
+      fi
+      require_setup_access
+      load_catalog
+      bootstrap
+      ;;
+    apply)
+      [ "${REQUEST_METHOD:-}" = POST ] || fail "Use POST to submit setup." "405 Method Not Allowed" "error.invalidRequest"
+      apply_setup
+      ;;
+    reopen|language-set|adguard-install|skip)
+      fail "Open a new setup session from LuCI." "403 Forbidden" "error.setupClosed"
+      ;;
+    *) fail "Unknown setup action." "200 OK" "error.invalidRequest" ;;
   esac
 fi
