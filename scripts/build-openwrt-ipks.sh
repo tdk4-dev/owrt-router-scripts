@@ -52,7 +52,7 @@ pr_select_active_public_key || exit 1
   exit 1
 }
 case "$APP_VERSION:$PKG_VERSION" in
-  0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1) ;;
+  0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1) ;;
   *)
     printf '%s' "$APP_VERSION:$PKG_VERSION" |
       grep -Eq '^0\.7\.11(-rc\.[0-9]+)?:0\.7\.11(~rc[0-9]+)?-[0-9]+$' || {
@@ -174,7 +174,7 @@ fi
 case "$root_prefix" in ""|/*) ;; *) exit 1 ;; esac
 
 EOF
-  if [ "$APP_VERSION" = 0.7.12-rc.1 ]; then
+  if [ "$APP_VERSION" = 0.7.12-rc.1 ] || [ "$APP_VERSION" = 0.7.12-rc.2 ]; then
     xray_version="$(jq -er .version "$ROOT_DIR/release/xray-core-lock.json")"
     xray_amd64="$(jq -er .architectures.x86_64.binary_sha256 "$ROOT_DIR/release/xray-core-lock.json")"
     xray_arm64="$(jq -er '.architectures["aarch64_cortex-a53"].binary_sha256' "$ROOT_DIR/release/xray-core-lock.json")"

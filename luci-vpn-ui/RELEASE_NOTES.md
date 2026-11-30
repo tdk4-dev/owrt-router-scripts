@@ -1,10 +1,13 @@
-# Router UI 0.7.12 RC 1
+# Router UI 0.7.12 RC 2
 
-The application version is `0.7.12-rc.1`. OpenWrt records the internal
-package version as `0.7.12~rc1-1`, with revision 1.
+The application version is `0.7.12-rc.2`. OpenWrt records the internal
+package version as `0.7.12~rc2-1`, with revision 1.
 
 - VLESS profiles cover TCP/REALITY, XHTTP/REALITY stream-one, XHTTP/TLS
   packet-up, and WebSocket/TLS. The signed Xray dependency is 26.11.9.
+- TProxy merges overlapping IPv4 exclusions, including an endpoint address
+  already covered by a LAN subnet. Updates also repair the same set in
+  retained transparent-proxy init scripts.
 - The cold HTTPS check uses each saved profile while the active proxy
   continues forwarding. The forwarding guard stays in place if TProxy
   restart fails.

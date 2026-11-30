@@ -21,10 +21,14 @@ for file in "$manifest" "$manifest.sig" "$candidate" "$candidate.sig" "$key"; do
 done
 usign -q -V -m "$candidate" -x "$candidate.sig" -p "$key" &&
   usign -q -V -m "$manifest" -x "$manifest.sig" -p "$key" || fail "signature verification failed"
+case "$(jsonfilter -i "$candidate" -e '@.app_version')" in
+  0.7.12-rc.1|0.7.12-rc.2) ;;
+  *) fail "unsupported Router UI candidate" ;;
+esac
+
 [ "$(get '@.candidate_manifest_sha256')" = "$(sha "$candidate")" ] &&
   [ "$(get '@.kind')" = router-ui-xray-dependency ] &&
   [ "$(get '@.schema_version')" = 1 ] &&
-  [ "$(jsonfilter -i "$candidate" -e '@.app_version')" = 0.7.12-rc.1 ] &&
   [ "$(jsonfilter -i "$candidate" -e '@.channel')" = candidate ] || fail "candidate manifest binding mismatch"
 
 # Read identifiers without sourcing /etc/openwrt_release.

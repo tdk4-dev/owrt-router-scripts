@@ -64,7 +64,7 @@ def main():
     subprocess.run([options.usign, "-q", "-V", "-p", str(options.public_key),
                     "-m", str(manifest), "-x", str(manifest.with_suffix(".json.sig"))], check=True)
     candidate = json.loads(manifest.read_text())
-    if candidate["app_version"] != "0.7.12-rc.1" or candidate["channel"] != "candidate":
+    if candidate["app_version"] not in {"0.7.12-rc.1", "0.7.12-rc.2"} or candidate["channel"] != "candidate":
         raise ValueError("Unexpected Router UI candidate identity")
     options.output.mkdir(mode=0o700)
     packages = {}

@@ -33,6 +33,10 @@ case "$*" in
   'add element inet xray_transparent vpn_ui_device_bypass4 { 192.0.2.25 }')
     [ "${VPN_UI_TEST_SYNC_FAIL:-0}" != 1 ] || exit 1
     printf '%s\n' 192.0.2.25 >> "$VPN_UI_TEST_KERNEL_STATE/members" ;;
+  'add set inet xray_transparent bypass4 { type ipv4_addr; flags interval; auto-merge; }')
+    : > "$VPN_UI_TEST_KERNEL_STATE/merge" ;;
+  'add element inet xray_transparent bypass4 '*192.168.1.2/32*)
+    [ -f "$VPN_UI_TEST_KERNEL_STATE/merge" ] ;;
   'add set inet xray_transparent vpn_ui_device_bypass4 { type ipv4_addr; flags interval; }')
     : > "$VPN_UI_TEST_KERNEL_STATE/members" ;;
   'list set inet xray_transparent bypass4'|'list set inet xray_transparent vpn_ui_device_bypass4') [ -f "$table" ] ;;
@@ -49,7 +53,7 @@ case "$*" in
     if [ "${VPN_UI_TEST_GUARDED_RESTART:-0}" = 1 ] && [ ! -f "$VPN_UI_TEST_KERNEL_STATE/guard" ]; then
       : > "$VPN_UI_TEST_KERNEL_STATE/unguarded"
     fi
-    rm -f "$table" "$VPN_UI_TEST_KERNEL_STATE/members" ;;
+    rm -f "$table" "$VPN_UI_TEST_KERNEL_STATE/members" "$VPN_UI_TEST_KERNEL_STATE/merge" ;;
   'add table inet xray_transparent') : > "$table" ;;
   *)
     [ -f "$table" ] || exit 1
@@ -91,12 +95,14 @@ PATH="$TMP_ROOT/bin:$PATH"
 VPN_UI_TEST_KERNEL_STATE="$TMP_ROOT/state"
 export PATH VPN_UI_TEST_KERNEL_STATE
 . "$INIT"
+FIN0_IP=192.168.1.2
 
 grep -Fq 'EXTRA_COMMANDS="running"' "$INIT"
 grep -Fq 'running Check whether complete transparent-proxy kernel state is present' "$INIT"
 start
 running
 [ -f "$TMP_ROOT/state/table" ]
+[ -f "$TMP_ROOT/state/merge" ]
 [ -f "$TMP_ROOT/state/rule" ]
 [ -f "$TMP_ROOT/state/route" ]
 grep -Fqx 192.0.2.25 "$TMP_ROOT/state/members"
