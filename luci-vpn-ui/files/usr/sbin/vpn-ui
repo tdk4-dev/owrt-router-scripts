@@ -2081,7 +2081,7 @@ render_vless_stream_settings() {
       printf '}'
       ;;
     tls)
-      printf ',"tlsSettings":{"serverName":'; json_string "$P_SNI"
+      printf ',"tlsSettings":{"useSystemCA":true,"serverName":'; json_string "$P_SNI"
       printf ',"fingerprint":'; json_string "$P_FINGERPRINT"
       if [ -n "$alpn" ]; then
         printf ',"alpn":['

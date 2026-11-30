@@ -12,6 +12,13 @@ package version as `0.7.12~rc1-1`, with revision 1.
 ## Installation and recovery
 
 Use published Router UI 0.7.11 with updater protocol 2 as the baseline.
+For a legacy 0.7.9 installation, use the official 0.7.11 release installer
+first. Its signed manifest selects the 0.7.9 status-page compatibility
+adapter. Reboot and verify 0.7.11 before installing the Xray dependency
+and checking the RC in System > Update. The published 0.7.11 installer
+accepts an explicit target with `sh install-router-ui-release.sh 0.7.11`
+when obtained from the verified 0.7.11 release assets.
+
 An earlier local test build identifying itself as 0.7.12 sorts above this
 candidate. Run that build's recorded rollback to the signed 0.7.11 baseline,
 then verify the installed version and manifest before continuing.
