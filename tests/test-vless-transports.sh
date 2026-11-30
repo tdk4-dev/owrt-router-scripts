@@ -40,6 +40,9 @@ roundtrip() {
 roundtrip "type=tcp&security=reality&flow=xtls-rprx-vision&$REALITY" '
   .streamSettings.network == "tcp" and .streamSettings.security == "reality" and
   .settings.vnext[0].users[0].flow == "xtls-rprx-vision"'
+roundtrip "type=tcp&security=reality&$REALITY" '
+  .streamSettings.network == "tcp" and .streamSettings.security == "reality" and
+  (.settings.vnext[0].users[0] | has("flow") | not)'
 roundtrip "type=xhttp&security=reality&mode=stream-one&path=%2Ftest%2Babc&$REALITY" '
   .streamSettings.xhttpSettings == {"path":"/test+abc","mode":"stream-one"} and
   .streamSettings.security == "reality" and (.settings.vnext[0].users[0] | has("flow") | not)'

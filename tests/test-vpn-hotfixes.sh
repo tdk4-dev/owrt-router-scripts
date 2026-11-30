@@ -131,8 +131,6 @@ jq -e '
     .evidence == "qualified-exact-byte-package-only")
 ' "$ROOT_DIR/release/transition-matrix.json" >/dev/null
 
-grep -q 'flow_json=""' "$HELPER"
-grep -q '"encryption": "none"\$flow_json' "$HELPER"
 ! grep -q 'P_FLOW="xtls-rprx-vision"' "$HELPER"
 ! grep -q '"port": "8080"' "$HELPER"
 ! grep -q '"protocol": \["bittorrent"\]' "$HELPER"
