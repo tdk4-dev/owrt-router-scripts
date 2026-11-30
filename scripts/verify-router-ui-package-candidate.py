@@ -15,6 +15,9 @@ FINGERPRINT = "d055711acf1d9a5b"
 TUPLES = {
     ("0.7.11-rc.24", "0.7.11~rc24-1", "candidate"),
     ("0.7.11", "0.7.11-1", "stable"),
+    ("0.7.12", "0.7.12-1", "stable"),
+    ("0.7.12-rc.1", "0.7.12~rc1-1", "candidate"),
+    ("0.7.12-rc.2", "0.7.12~rc2-1", "candidate"),
 }
 PACKAGE_ONLY_ASSETS = frozenset("""
 router-release-manifest.json router-release-manifest.json.sig
@@ -93,6 +96,12 @@ def verify_package_only(release, identity):
             require(document.get(field) == identity[field], "artifact identity mismatch: " + field)
         require(document.get("source_commit") == identity["source_sha"] and
                 document.get("source_dirty") is False, "artifact source mismatch")
+    if identity["app_version"] == "0.7.12":
+        require(manifest.get("supported_targets") == ["x86/64"] and
+                manifest.get("supported_openwrt") == {"min": "24.10.5", "max": "24.10.5"} and
+                manifest.get("transitions") == [{"source_version": "0.7.11",
+                                                 "source_protocol": 2, "mode": "package-v2"}],
+                "0.7.12 patch scope mismatch")
     require(manifest.get("channel") == identity["channel"], "artifact channel mismatch")
     require(manifest.get("release_tag") == "vpn-panel-v" + identity["app_version"],
             "artifact tag identity mismatch")

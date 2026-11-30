@@ -51,18 +51,16 @@ pr_select_active_public_key || exit 1
   printf 'luci-vpn-ui/VERSION is empty\n' >&2
   exit 1
 }
-[ "${APP_VERSION%%-rc.*}" = "0.7.11" ] || {
-  printf '0.7.11 bridge package build refuses app version %s\n' "$APP_VERSION" >&2
-  exit 1
-}
-printf '%s' "$APP_VERSION" | grep -Eq '^0\.7\.11(-rc\.[0-9]+)?$' || {
-  printf '0.7.11 bridge package build refuses malformed app version %s\n' "$APP_VERSION" >&2
-  exit 1
-}
-printf '%s' "$PKG_VERSION" | grep -Eq '^0\.7\.11(~rc[0-9]+)?-[0-9]+$' || {
-  printf '0.7.11 bridge package build refuses malformed package version %s\n' "$PKG_VERSION" >&2
-  exit 1
-}
+case "$APP_VERSION:$PKG_VERSION" in
+  0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1) ;;
+  *)
+    printf '%s' "$APP_VERSION:$PKG_VERSION" |
+      grep -Eq '^0\.7\.11(-rc\.[0-9]+)?:0\.7\.11(~rc[0-9]+)?-[0-9]+$' || {
+      printf 'Unsupported package build identity: %s / %s\n' "$APP_VERSION" "$PKG_VERSION" >&2
+      exit 1
+    }
+    ;;
+esac
 case "$SOURCE_DIRTY" in true|false) ;; *)
   printf 'SOURCE_DIRTY must be true or false\n' >&2
   exit 1
@@ -174,6 +172,43 @@ if [ "${PREMIER_ROUTER_HOST_TEST:-0}" = 1 ]; then
   root_prefix="${PREMIER_ROUTER_PACKAGE_ROOT:-}"
 fi
 case "$root_prefix" in ""|/*) ;; *) exit 1 ;; esac
+
+EOF
+  if [ "$APP_VERSION" = 0.7.12-rc.1 ] || [ "$APP_VERSION" = 0.7.12-rc.2 ]; then
+    xray_version="$(jq -er .version "$ROOT_DIR/release/xray-core-lock.json")"
+    xray_amd64="$(jq -er .architectures.x86_64.binary_sha256 "$ROOT_DIR/release/xray-core-lock.json")"
+    xray_arm64="$(jq -er '.architectures["aarch64_cortex-a53"].binary_sha256' "$ROOT_DIR/release/xray-core-lock.json")"
+    printf 'required_xray_version=%s\nrequired_xray_amd64=%s\nrequired_xray_arm64=%s\n' \
+      "$xray_version" "$xray_amd64" "$xray_arm64" >> "$control_dir/preinst"
+    cat >> "$control_dir/preinst" <<'EOF'
+if [ -z "$root_prefix" ]; then
+  # The outer opkg install holds its lock while executing preinst.
+  installed_xray="$(awk '
+    BEGIN { RS=""; FS="\n" }
+    {
+      name=version=status=""
+      for (i=1; i<=NF; i++) {
+        if ($i ~ /^Package: /) name=substr($i,10)
+        if ($i ~ /^Version: /) version=substr($i,10)
+        if ($i ~ /^Status: /) status=substr($i,9)
+      }
+      if (name == "xray-core" && status ~ / installed$/) print version
+    }
+  ' /usr/lib/opkg/status)"
+  case "$(uname -m)" in
+    x86_64) required_xray_hash="$required_xray_amd64" ;;
+    aarch64) required_xray_hash="$required_xray_arm64" ;;
+    *) exit 1 ;;
+  esac
+  if [ "$installed_xray" != "$required_xray_version" ] ||
+    [ "$(sha256sum /usr/bin/xray 2>/dev/null | awk '{print $1}')" != "$required_xray_hash" ]; then
+    printf '%s\n' 'Install the verified Xray dependency for this candidate before applying the Router UI IPKs.' >&2
+    exit 1
+  fi
+fi
+EOF
+  fi
+  cat >> "$control_dir/preinst" <<'EOF'
 
 snapshot_transparent_init_prestate() {
   active="$root_prefix/root/premier-router-updates/active-transaction"

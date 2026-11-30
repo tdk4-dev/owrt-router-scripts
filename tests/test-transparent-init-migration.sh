@@ -27,7 +27,7 @@ transparent_init_check "$init"
 cmp -s "$init" "$WORK/original"
 transparent_init_migrate "$init" "$sha"
 [ ! -e "$init-opkg" ]
-awk '/^# premier-router lifecycle migration v1$/ {exit} {
+awk '/^# premier-router lifecycle migration v2$/ {exit} {
   sub(/^vpn_ui_legacy_start\(\)/, "start()"); print
 }' "$init" | sed '${/^$/d;}' > "$WORK/restored"
 cmp -s "$WORK/original" "$WORK/restored"
@@ -73,4 +73,24 @@ VPN_UI_TEST_SYNC_FAIL=1
 export VPN_UI_TEST_SYNC_FAIL
 ! start
 ! running
+# A retained v2 conffile can still have the old, non-merging destination set.
+retained="$WORK/retained"
+awk '
+  /^vpn_ui_legacy_start\(\)/ {
+    print
+    print "\tnft \047add set inet xray_transparent bypass4 { type ipv4_addr; flags interval; }\047"
+    print "\tnft \047add set inet xray_transparent vpn_ui_device_bypass4 { type ipv4_addr; flags interval; }\047"
+    next
+  }
+  { print }
+' "$init" > "$retained"
+cp "$ROOT_DIR/luci-vpn-ui/files/etc/init.d/xray-transparent" "$retained-opkg"
+transparent_init_migrate "$retained" "$sha"
+grep -Fq ' bypass4 { type ipv4_addr; flags interval; auto-merge; }' "$retained"
+grep -Fq ' vpn_ui_device_bypass4 { type ipv4_addr; flags interval; }' "$retained"
+before="$(sha256sum "$retained" | awk '{print $1}')"
+cp "$ROOT_DIR/luci-vpn-ui/files/etc/init.d/xray-transparent" "$retained-opkg"
+transparent_init_migrate "$retained" "$sha"
+[ "$(sha256sum "$retained" | awk '{print $1}')" = "$before" ]
+
 printf 'Legacy conffile body, guarded lifecycle, idempotence and refusal tests passed\n'

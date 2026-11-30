@@ -145,7 +145,28 @@ return view.extend({
 	},
 
 	handleRefresh: function() {
-		return this.runAction(['refresh-pings'], _('Refreshing VPN status'));
+		var profiles = (this.data || {}).profiles || [];
+		if (!profiles.length)
+			return;
+
+		ui.showModal(_('Measuring VPN latency'), [
+			E('p', { 'class': 'spinning' }, _('Checking the saved profiles over HTTPS...'))
+		]);
+
+		// One bounded probe per RPC avoids the RPC timeout on larger profile lists.
+		return profiles.reduce(function(pending, profile) {
+			return pending.then(function() {
+				return this.callHelper(['refresh-pings', profile.id]);
+			}.bind(this));
+		}.bind(this), Promise.resolve()).then(function() {
+			return this.callHelper(['status']);
+		}.bind(this)).then(function(data) {
+			ui.hideModal();
+			this.refresh(data);
+		}.bind(this)).catch(function(err) {
+			ui.hideModal();
+			this.notify(err.message || err);
+		}.bind(this));
 	},
 
 	handleAdd: function() {
@@ -658,8 +679,12 @@ return view.extend({
 		});
 		var rows = profiles.map(function(profile) {
 			var selected = !!profile.selected;
-			var ping = profile.ping || '-';
-			var pingClass = ping == 'timeout' ? 'vpn-ping-bad' : (ping == 'not tested' || ping.indexOf('tcp ') == 0 ? 'vpn-muted' : 'vpn-ping-ok');
+			var ping = profile.ping;
+			var measured = /^[0-9]+ ms$/.test(ping || '');
+			var failed = ping === 'timeout' || ping === 'unavailable';
+			var pingClass = measured ? 'vpn-ping-ok' : failed ? 'vpn-ping-bad' : 'vpn-muted';
+			var latency = measured ? ping : ping === 'timeout' ? _('Timed out') :
+				ping === 'unavailable' ? _('Unavailable') : _('Not tested');
 
 			return E('tr', { 'class': 'tr vpn-profile-row' + (selected ? ' vpn-selected' : '') }, [
 				E('td', { 'class': 'td left' }, [
@@ -689,7 +714,7 @@ return view.extend({
 					profile.source_id ? E('div', { 'class': 'vpn-muted' }, subscriptionNames[profile.source_id] || _('Subscription')) : ''
 				]),
 				E('td', { 'class': 'td left' }, [
-					E('span', { 'class': pingClass }, ping)
+					E('span', { 'class': pingClass }, latency)
 				]),
 				E('td', { 'class': 'td left' }, [
 					E('span', { 'class': 'label' + (selected ? ' notice' : '') }, selected ? _('Enabled') : _('Saved'))
@@ -711,7 +736,7 @@ return view.extend({
 				E('th', { 'class': 'th left' }, _('Use')),
 				E('th', { 'class': 'th left' }, _('Node')),
 				E('th', { 'class': 'th left' }, _('Protocol')),
-				E('th', { 'class': 'th left' }, _('Ping')),
+				E('th', { 'class': 'th left', 'title': _('Time to first byte of a fresh HTTPS request through the profile') }, _('HTTPS latency')),
 				E('th', { 'class': 'th left' }, _('Status')),
 				E('th', { 'class': 'th right' }, '')
 			])
@@ -735,7 +760,9 @@ return view.extend({
 				E('input', {
 					'data-control-id': 'vpn-profile-url',
 					'id': 'vpn-vless-url',
-					'type': 'text',
+					'type': 'password',
+					'autocomplete': 'off',
+					'spellcheck': 'false',
 					'placeholder': 'vless://...',
 					'disabled': (isReadonlyView || profileMutationDisabled) ? true : null
 				}),
@@ -750,7 +777,7 @@ return view.extend({
 					'class': 'cbi-button cbi-button-neutral',
 					'disabled': (isReadonlyView || profileMutationDisabled) ? true : null,
 					'click': ui.createHandlerFn(this, 'handleRefresh')
-				}, _('Refresh pings'))
+				}, _('Measure latency'))
 			]),
 			this.renderProfileTable(data)
 		]);

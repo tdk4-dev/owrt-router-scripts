@@ -1,3 +1,53 @@
+# Router UI 0.7.12 RC 2
+
+The application version is `0.7.12-rc.2`. OpenWrt records the internal
+package version as `0.7.12~rc2-1`, with revision 1.
+
+- VLESS profiles cover TCP/REALITY, XHTTP/REALITY stream-one, XHTTP/TLS
+  packet-up, and WebSocket/TLS. The signed Xray dependency is 26.11.9.
+- TProxy merges overlapping IPv4 exclusions, including an endpoint address
+  already covered by a LAN subnet. Updates also repair the same set in
+  retained transparent-proxy init scripts.
+- The cold HTTPS check uses each saved profile while the active proxy
+  continues forwarding. The forwarding guard stays in place if TProxy
+  restart fails.
+
+## Installation and recovery
+
+Use published Router UI 0.7.11 with updater protocol 2 as the baseline.
+For a legacy 0.7.9 installation, use the official 0.7.11 release installer
+first. Its signed manifest selects the 0.7.9 status-page compatibility
+adapter. Reboot and verify 0.7.11 before installing the Xray dependency
+and checking the RC in System > Update. The published 0.7.11 installer
+accepts an explicit target with `sh install-router-ui-release.sh 0.7.11`
+when obtained from the verified 0.7.11 release assets.
+
+An earlier local test build identifying itself as 0.7.12 sorts above this
+candidate. Run that build's recorded rollback to the signed 0.7.11 baseline,
+then verify the installed version and manifest before continuing.
+
+The release stages the three Router UI IPKs and a separately signed,
+architecture-specific Xray dependency set. The signed dependency manifest
+binds both Xray IPKs to the exact Router UI manifest hash. Keep the target's
+two Xray IPKs and both signed manifests in temporary storage. Use the
+trusted lab signer public key with the dependency tool from this source:
+
+```sh
+sh apply-xray-dependency.sh upgrade XRAY_ASSETS UI_MANIFEST TRUSTED_PUBLIC_KEY
+```
+
+Use **System > Update** on the candidate channel, complete the reboot,
+and check that the updater reached the committed state. To return to the
+published baseline, run the generated Router UI rollback first. Then run
+the same dependency tool with `rollback` to restore the original Xray package.
+
+If a TProxy restart fails while forwarding is guarded, repair the service
+and retry its restart from the router's local management interface. A verified
+restart removes the guard. Management traffic addressed to the router uses
+the input hook throughout.
+
+---
+
 # Router UI 0.7.11
 
 Package-first transition for existing OpenWrt installations. Application

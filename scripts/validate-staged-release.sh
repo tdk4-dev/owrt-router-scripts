@@ -44,7 +44,10 @@ strict_trust_script_matches() {
 }
 for tool in awk cmp find grep gzip jq sed sha256sum sort tar wc "$USIGN_BIN"; do need "$tool"; done
 
-[ "${APP_VERSION%%-rc.*}" = 0.7.11 ] || fail "validator is scoped to Router UI 0.7.11"
+case "$APP_VERSION:$PKG_VERSION" in
+  0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1|0.7.11:0.7.11-*|0.7.11-rc.*:0.7.11~rc*-*) ;;
+  *) fail "unsupported Router UI release identity: $APP_VERSION / $PKG_VERSION" ;;
+esac
 case "$RELEASE_CHANNEL" in candidate|stable) ;; *) fail "unsupported release channel: $RELEASE_CHANNEL" ;; esac
 [ -d "$RELEASE_DIR" ] || fail "missing release directory: $RELEASE_DIR"
 for file in router-release-manifest.json router-release-manifest.json.sig \
@@ -157,11 +160,18 @@ if [ -n "${FACTORY_PRODUCT_VERSION:-}" ]; then
 fi
 
 printf "DISTRIB_RELEASE='%s'\nDISTRIB_TARGET='x86/64'\n" "$OPENWRT_VERSION" > "$WORK/openwrt_release"
+source_version=0.7.10
+source_protocol=1
+if [ "${APP_VERSION%%-rc.*}" = 0.7.12 ]; then
+  source_version=0.7.11
+  source_protocol=2
+fi
 PREMIER_ROUTER_HOST_TEST=1 PR_USIGN_BIN="$USIGN_BIN" \
   PR_OPENWRT_RELEASE_FILE="$WORK/openwrt_release" \
-  sh -c '. "$1"; pr_manifest_validate "$2" "$3" 0.7.10 1' sh \
+  sh -c '. "$1"; pr_manifest_validate "$2" "$3" "$4" "$5"' sh \
   "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/update-lib.sh" \
-  "$MANIFEST" "$EXPECTED_RELEASE_KEY_ID" || fail "manifest semantic validation failed"
+  "$MANIFEST" "$EXPECTED_RELEASE_KEY_ID" "$source_version" "$source_protocol" ||
+  fail "manifest semantic validation failed"
 
 jq -e --arg version "$APP_VERSION" --arg package "$PKG_VERSION" \
   --arg channel "$RELEASE_CHANNEL" \
@@ -182,7 +192,21 @@ jq -e --arg version "$APP_VERSION" --arg package "$PKG_VERSION" \
   ([.packages[].install_order] == [1,2,3]) and
   ([.packages[].name] == ["premier-router-core","luci-app-premier-router","premier-router-setup"])
 ' "$MANIFEST" >/dev/null || fail "manifest authority fields mismatch"
-if [ "$RELEASE_CHANNEL" = stable ]; then
+if [ "$APP_VERSION" = 0.7.12 ]; then
+  jq -e '
+    .channel == "stable" and .images == [] and
+    .supported_targets == ["x86/64"] and
+    .supported_openwrt == {min:"24.10.5",max:"24.10.5"} and
+    .transitions == [{source_version:"0.7.11",source_protocol:2,mode:"package-v2"}]
+  ' "$MANIFEST" >/dev/null || fail "0.7.12 patch scope mismatch"
+elif [ "$APP_VERSION" = 0.7.12-rc.1 ] || [ "$APP_VERSION" = 0.7.12-rc.2 ]; then
+  jq -e '
+    .channel == "candidate" and .images == [] and
+    .supported_targets == ["x86/64","mediatek/filogic"] and
+    .supported_openwrt == {min:"24.10.5",max:"24.10.8"} and
+    .transitions == [{source_version:"0.7.11",source_protocol:2,mode:"package-v2"}]
+  ' "$MANIFEST" >/dev/null || fail "0.7.12 RC scope mismatch"
+elif [ "$RELEASE_CHANNEL" = stable ]; then
   jq -e '
     .app_version == "0.7.11" and .package_version == "0.7.11-1" and
     any(.transitions[];

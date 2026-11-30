@@ -6,6 +6,7 @@ HELPER="$ROOT_DIR/luci-vpn-ui/files/usr/sbin/vpn-ui"
 UPDATER="$ROOT_DIR/luci-vpn-ui/files/usr/sbin/vpn-ui-update"
 UPDATE_VIEW="$ROOT_DIR/luci-vpn-ui/files/www/luci-static/resources/view/system/update.js"
 TAILSCALE_VIEW="$ROOT_DIR/luci-vpn-ui/files/www/luci-static/resources/view/network/tailscale.js"
+VPN_VIEW="$ROOT_DIR/luci-vpn-ui/files/www/luci-static/resources/view/network/vpn.js"
 
 extract_function() {
   sed -n "/^$1()/,/^}/p" "$2"
@@ -41,9 +42,13 @@ grep -Fq "_('Tailscale logged out.')" "$TAILSCALE_VIEW"
 # Subscription and reachability refreshes are synchronous and verify newly written output.
 extract_function cmd_subscription_sync "$HELPER" | grep -Fq 'sync_subscription'
 extract_function sync_subscription "$HELPER" | grep -Fq 'subscription metadata postcondition failed'
-extract_function cmd_refresh_pings "$HELPER" | grep -Fq 'rm -f "$PING_DIR/$id"'
-extract_function cmd_refresh_pings "$HELPER" | grep -Fq 'wait'
-extract_function cmd_refresh_pings "$HELPER" | grep -Fq 'fresh result for every profile'
+extract_function cmd_refresh_pings "$HELPER" | grep -Fq 'flock -n 9'
+extract_function cmd_refresh_pings "$HELPER" | grep -Fq 'refresh_profile_ping "$id" || die_json'
+extract_function refresh_profile_ping "$HELPER" | grep -Fq 'mv -f'
+grep -Fq "this.callHelper(['refresh-pings', profile.id])" "$VPN_VIEW"
+sed -n '/^probe_profile_https()/,/^)/p' "$HELPER" | grep -Fq -- '--noproxy'
+! extract_function cmd_auto_tick "$HELPER" | grep -Eq 'PING_DIR|probe_profile_https'
+! extract_function best_pool_profile "$HELPER" | grep -Eq 'PING_DIR|probe_profile_https'
 
 # Automatic-switch settings are committed and re-read; scheduled switching propagates apply failure.
 extract_function cmd_auto_config "$HELPER" | grep -Fq 'automatic-switch configuration postcondition failed'

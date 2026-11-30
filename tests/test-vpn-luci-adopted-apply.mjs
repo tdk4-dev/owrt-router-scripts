@@ -253,7 +253,7 @@ case "\${1:-}" in running|restart|stop|start) exit 0 ;; *) exit 1 ;; esac
 	assertEnabled(renderedProfiles, node =>
 		node.tag === 'button' && (node.children || []).includes('Add'), 'Profile Add');
 	assertEnabled(renderedProfiles, node =>
-		node.tag === 'button' && (node.children || []).includes('Refresh pings'), 'Refresh pings');
+		node.tag === 'button' && (node.children || []).includes('Measure latency'), 'Measure latency');
 	assertEnabled(renderedProfiles, node =>
 		node.tag === 'button' && (node.children || []).includes('Use'), 'Profile Use');
 	const renderedSubscriptions = page.renderSubscriptions(adoptedStatus);
@@ -268,6 +268,33 @@ case "\${1:-}" in running|restart|stop|start) exit 0 ;; *) exit 1 ;; esac
 		...adoptedStatus,
 		devices: [{ hostname: 'fixture', ip: '192.0.2.6', mac: '02:00:00:00:00:06', vpn_disabled: false }]
 	}), node => node.tag === 'button' && (node.children || []).includes('Disable'), 'Device VPN control');
+
+	const probeCalls = [];
+	const refreshPage = Object.create(page);
+	refreshPage.data = { profiles: [{ id: 'current' }, { id: 'alternate' }] };
+	refreshPage.callHelper = async args => {
+		probeCalls.push(Array.from(args));
+		return args[0] === 'status' ? adoptedStatus : { ok: true };
+	};
+	refreshPage.refresh = data => assert.equal(data, adoptedStatus);
+	await refreshPage.handleRefresh();
+	assert.deepEqual(probeCalls, [['refresh-pings', 'current'], ['refresh-pings', 'alternate'], ['status']]);
+
+	const latencyRows = page.renderProfileTable({
+		...adoptedStatus,
+		profiles: [
+			{ id: 'measured', ping: '135 ms' },
+			{ id: 'failed', ping: 'unavailable' },
+			{ id: 'expired', ping: 'not tested' },
+			{ id: 'legacy', ping: 'tcp 5 ms' }
+		]
+	});
+	for (const label of ['135 ms', 'Unavailable', 'Not tested']) {
+		assert.ok(findElement(latencyRows, node => node.tag === 'span' &&
+			(node.children || []).includes(label)), `${label} must render`);
+	}
+	assert.equal(findElement(latencyRows, node => node.tag === 'span' &&
+		(node.children || []).includes('tcp 5 ms')), null);
 
 	const selectResult = JSON.parse(backend(['select', 'alternate']).stdout);
 	assert.equal(selectResult.ok, true);

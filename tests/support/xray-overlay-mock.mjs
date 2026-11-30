@@ -111,21 +111,14 @@ if (command === 'patch-profile') {
 	});
 	if (endpointMatches.length !== 1)
 		fail(`expected exactly one isolated current endpoint bypass, found ${endpointMatches.length}`);
-	server.address = profile.address;
-	server.port = profile.port;
-	user.id = profile.uuid;
+	const wanted = profile.outbound.settings.vnext[0];
+	server.address = wanted.address;
+	server.port = wanted.port;
+	user.id = wanted.users[0].id;
 	user.encryption = 'none';
-	if (profile.flow) user.flow = profile.flow;
+	if (wanted.users[0].flow) user.flow = wanted.users[0].flow;
 	else delete user.flow;
-	outbound.streamSettings.network = 'tcp';
-	outbound.streamSettings.security = 'reality';
-	Object.assign(reality, {
-		serverName: profile.server_name,
-		fingerprint: profile.fingerprint,
-		publicKey: profile.public_key,
-		shortId: profile.short_id,
-		spiderX: profile.spider_x
-	});
+	Object.assign(reality, profile.outbound.streamSettings.realitySettings);
 	const [ruleIndex, itemIndex] = endpointMatches[0];
 	candidate.routing.rules[ruleIndex].ip[itemIndex] = `${profile.new_vps_ip}/32`;
 	profileUpdated = true;

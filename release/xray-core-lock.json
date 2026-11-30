@@ -1,0 +1,23 @@
+{
+  "upstream": "https://github.com/XTLS/Xray-core/releases/tag/v26.11.9",
+  "version": "26.11.9-r1",
+  "rollback_version": "25.1.30-r1",
+  "architectures": {
+    "x86_64": {
+      "target": "x86/64",
+      "upstream_filename": "Xray-linux-64.zip",
+      "upstream_sha256": "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82",
+      "binary_sha256": "e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d",
+      "binary_size": 35434620,
+      "stock_sha256": "d27e7689aad8eb727dc0f10def47a634de9020565590c941997dcf0fd25318cb"
+    },
+    "aarch64_cortex-a53": {
+      "target": "mediatek/filogic",
+      "upstream_filename": "Xray-linux-arm64-v8a.zip",
+      "upstream_sha256": "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be",
+      "binary_sha256": "c2d1e66a130556d32089adcf38202fcb6f9027e41fb456cc2cda9a5fabdc093a",
+      "binary_size": 32964732,
+      "stock_sha256": "2d53d3b46c68f29d0743d3aa91a6f89d866d9d9835fb6f13729c34e0d18d86ca"
+    }
+  }
+}
