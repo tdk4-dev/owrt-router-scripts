@@ -27,7 +27,7 @@ transparent_init_check "$init"
 cmp -s "$init" "$WORK/original"
 transparent_init_migrate "$init" "$sha"
 [ ! -e "$init-opkg" ]
-awk '/^# premier-router lifecycle migration v1$/ {exit} {
+awk '/^# premier-router lifecycle migration v2$/ {exit} {
   sub(/^vpn_ui_legacy_start\(\)/, "start()"); print
 }' "$init" | sed '${/^$/d;}' > "$WORK/restored"
 cmp -s "$WORK/original" "$WORK/restored"

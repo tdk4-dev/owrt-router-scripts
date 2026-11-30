@@ -95,5 +95,7 @@ running() {
 }
 
 restart() {
-	stop && start
+	if . "${VPN_UI_ROOT_PREFIX:-}/usr/libexec/premier-router/transparent-routing.sh"; then
+		vpn_ui_restart_transparent
+	fi
 }

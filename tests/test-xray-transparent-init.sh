@@ -5,7 +5,10 @@ ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 INIT="$ROOT_DIR/luci-vpn-ui/files/etc/init.d/xray-transparent"
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/router-ui-transparent-init.XXXXXX")"
 trap 'rm -rf "$TMP_ROOT"' EXIT INT TERM
-mkdir -p "$TMP_ROOT/bin" "$TMP_ROOT/state" "$TMP_ROOT/usr/sbin" "$TMP_ROOT/etc/xray"
+mkdir -p "$TMP_ROOT/bin" "$TMP_ROOT/state" "$TMP_ROOT/usr/sbin" "$TMP_ROOT/etc/xray" \
+  "$TMP_ROOT/usr/libexec/premier-router"
+cp "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/transparent-routing.sh" \
+  "$TMP_ROOT/usr/libexec/premier-router/transparent-routing.sh"
 
 cat > "$TMP_ROOT/bin/nft" <<'EOF'
 #!/bin/sh
@@ -13,6 +16,12 @@ table="$VPN_UI_TEST_KERNEL_STATE/table"
 case "$*" in
   '-f -')
     batch="$(cat)"
+    case "$batch" in
+      *'add table inet premier_xray_restart'*)
+        printf '%s\n' "$batch" | grep -Fq 'hook forward priority -300' || exit 1
+        printf '%s\n' "$batch" | grep -Fq 'meta nfproto ipv4 iifname { "br-lan", "tailscale0" } counter drop' || exit 1
+        : > "$VPN_UI_TEST_KERNEL_STATE/guard"; exit 0 ;;
+    esac
     [ "${VPN_UI_TEST_SYNC_FAIL:-0}" != 1 ] || exit 1
     printf '%s\n' "$batch" | awk '/^add element/ {print $7}' > "$VPN_UI_TEST_KERNEL_STATE/members"
     ;;
@@ -34,7 +43,13 @@ case "$*" in
       'ip saddr @vpn_ui_device_bypass4 accept' \
       'meta l4proto tcp tproxy to :12345' \
       'meta l4proto udp tproxy to :12345' ;;
-  'delete table inet xray_transparent') rm -f "$table" "$VPN_UI_TEST_KERNEL_STATE/members" ;;
+  'list table inet premier_xray_restart') [ -f "$VPN_UI_TEST_KERNEL_STATE/guard" ] ;;
+  'delete table inet premier_xray_restart') rm "$VPN_UI_TEST_KERNEL_STATE/guard" ;;
+  'delete table inet xray_transparent')
+    if [ "${VPN_UI_TEST_GUARDED_RESTART:-0}" = 1 ] && [ ! -f "$VPN_UI_TEST_KERNEL_STATE/guard" ]; then
+      : > "$VPN_UI_TEST_KERNEL_STATE/unguarded"
+    fi
+    rm -f "$table" "$VPN_UI_TEST_KERNEL_STATE/members" ;;
   'add table inet xray_transparent') : > "$table" ;;
   *)
     [ -f "$table" ] || exit 1
@@ -85,8 +100,18 @@ running
 [ -f "$TMP_ROOT/state/rule" ]
 [ -f "$TMP_ROOT/state/route" ]
 grep -Fqx 192.0.2.25 "$TMP_ROOT/state/members"
+export VPN_UI_TEST_GUARDED_RESTART=1
 restart
 running
+[ ! -e "$TMP_ROOT/state/guard" ]
+export VPN_UI_TEST_NFT_FAIL_ON='add chain inet xray_transparent tproxy_prerouting'
+! restart
+[ -e "$TMP_ROOT/state/guard" ]
+unset VPN_UI_TEST_NFT_FAIL_ON
+restart
+running
+[ ! -e "$TMP_ROOT/state/guard" ] && [ ! -e "$TMP_ROOT/state/unguarded" ]
+unset VPN_UI_TEST_GUARDED_RESTART
 grep -Fqx 192.0.2.25 "$TMP_ROOT/state/members"
 stop
 ! running

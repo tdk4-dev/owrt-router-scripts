@@ -52,7 +52,7 @@ pr_select_active_public_key || exit 1
   exit 1
 }
 case "$APP_VERSION:$PKG_VERSION" in
-  0.7.12:0.7.12-1) ;;
+  0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1) ;;
   *)
     printf '%s' "$APP_VERSION:$PKG_VERSION" |
       grep -Eq '^0\.7\.11(-rc\.[0-9]+)?:0\.7\.11(~rc[0-9]+)?-[0-9]+$' || {
@@ -172,6 +172,31 @@ if [ "${PREMIER_ROUTER_HOST_TEST:-0}" = 1 ]; then
   root_prefix="${PREMIER_ROUTER_PACKAGE_ROOT:-}"
 fi
 case "$root_prefix" in ""|/*) ;; *) exit 1 ;; esac
+
+EOF
+  if [ "$APP_VERSION" = 0.7.12-rc.1 ]; then
+    xray_version="$(jq -er .version "$ROOT_DIR/release/xray-core-lock.json")"
+    xray_amd64="$(jq -er .architectures.x86_64.binary_sha256 "$ROOT_DIR/release/xray-core-lock.json")"
+    xray_arm64="$(jq -er '.architectures["aarch64_cortex-a53"].binary_sha256' "$ROOT_DIR/release/xray-core-lock.json")"
+    printf 'required_xray_version=%s\nrequired_xray_amd64=%s\nrequired_xray_arm64=%s\n' \
+      "$xray_version" "$xray_amd64" "$xray_arm64" >> "$control_dir/preinst"
+    cat >> "$control_dir/preinst" <<'EOF'
+if [ -z "$root_prefix" ]; then
+  xray_status="$(opkg status xray-core)"
+  case "$(uname -m)" in
+    x86_64) required_xray_hash="$required_xray_amd64" ;;
+    aarch64) required_xray_hash="$required_xray_arm64" ;;
+    *) exit 1 ;;
+  esac
+  if ! printf '%s\n' "$xray_status" | grep -Fqx "Version: $required_xray_version" ||
+    [ "$(sha256sum /usr/bin/xray 2>/dev/null | awk '{print $1}')" != "$required_xray_hash" ]; then
+    printf '%s\n' 'Install the verified Xray dependency for this candidate before applying the Router UI IPKs.' >&2
+    exit 1
+  fi
+fi
+EOF
+  fi
+  cat >> "$control_dir/preinst" <<'EOF'
 
 snapshot_transparent_init_prestate() {
   active="$root_prefix/root/premier-router-updates/active-transaction"
