@@ -22,7 +22,7 @@ for (const contract of [
 	'adopted selectors no longer identify the unique managed arrays',
 	'expected exactly one proxy VLESS outbound',
 	'single-server-reality-tcp-v1',
-	'proxy VLESS outbound is outside the supported single-server Reality TCP layout',
+	'proxy VLESS outbound is outside the supported single-server transport layout',
 	'expected exactly one isolated current endpoint bypass',
 	'non-managed Xray JSON semantics changed',
 	'non_managed_semantics_unchanged: true'
