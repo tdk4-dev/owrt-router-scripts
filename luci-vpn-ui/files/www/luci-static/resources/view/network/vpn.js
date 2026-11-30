@@ -760,7 +760,9 @@ return view.extend({
 				E('input', {
 					'data-control-id': 'vpn-profile-url',
 					'id': 'vpn-vless-url',
-					'type': 'text',
+					'type': 'password',
+					'autocomplete': 'off',
+					'spellcheck': 'false',
 					'placeholder': 'vless://...',
 					'disabled': (isReadonlyView || profileMutationDisabled) ? true : null
 				}),

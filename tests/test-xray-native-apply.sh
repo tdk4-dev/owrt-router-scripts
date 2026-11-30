@@ -58,6 +58,9 @@ VPN_UI_SOURCE_ONLY=1 VPN_UI_ROOT_PREFIX="$TMP_ROOT" . "$HELPER"
 export VPN_UI_ROOT_PREFIX
 init_state() { XRAY_SERVICE=xray; }
 load_profile_id() {
+  reset_profile_vars
+  P_PUBLIC_KEY=synthetic-key
+  P_SHORT_ID=01234567
   P_VPS_IP=198.51.100.20
   [ "$1" = current ] && P_VPS_IP=198.51.100.10
   return 0

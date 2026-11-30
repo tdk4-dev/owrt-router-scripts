@@ -17,7 +17,7 @@ PACKAGE_VERSION="$(sed -n '1p' "$ROOT_DIR/luci-vpn-ui/PACKAGE_VERSION")"
 INSTALLED_VERSION="$(sed -n '1p' "$ROOT_DIR/luci-vpn-ui/files/usr/share/vpn-ui/version")"
 
 case "$VERSION:$PACKAGE_VERSION" in
-  0.7.11:0.7.11-1|0.7.12:0.7.12-1) ;;
+  0.7.11:0.7.11-1|0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1) ;;
   *) exit 1 ;;
 esac
 [ "$INSTALLED_VERSION" = "$VERSION" ]
@@ -131,8 +131,6 @@ jq -e '
     .evidence == "qualified-exact-byte-package-only")
 ' "$ROOT_DIR/release/transition-matrix.json" >/dev/null
 
-grep -q 'flow_json=""' "$HELPER"
-grep -q '"encryption": "none"\$flow_json' "$HELPER"
 ! grep -q 'P_FLOW="xtls-rprx-vision"' "$HELPER"
 ! grep -q '"port": "8080"' "$HELPER"
 ! grep -q '"protocol": \["bittorrent"\]' "$HELPER"

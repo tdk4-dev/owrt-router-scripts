@@ -16,6 +16,8 @@ TUPLES = {
     ("0.7.11-rc.24", "0.7.11~rc24-1", "candidate"),
     ("0.7.11", "0.7.11-1", "stable"),
     ("0.7.12", "0.7.12-1", "stable"),
+    ("0.7.12-rc.1", "0.7.12~rc1-1", "candidate"),
+    ("0.7.12-rc.2", "0.7.12~rc2-1", "candidate"),
 }
 PACKAGE_ONLY_ASSETS = frozenset("""
 router-release-manifest.json router-release-manifest.json.sig

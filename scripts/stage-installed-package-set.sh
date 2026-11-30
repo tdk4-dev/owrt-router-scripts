@@ -20,7 +20,7 @@ export ROUTER_UI_RELEASE_ROOT
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 case "$APP_VERSION:$PKG_VERSION" in
-  0.7.12:0.7.12-1|0.7.11:0.7.11-*|0.7.11-rc.*:0.7.11~rc*-*) ;;
+  0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1|0.7.11:0.7.11-*|0.7.11-rc.*:0.7.11~rc*-*) ;;
   *) fail "unsupported Router UI release identity: $APP_VERSION / $PKG_VERSION" ;;
 esac
 if [ -n "$(git -C "$ROOT_DIR" status --short)" ]; then actual_source_dirty=true; else actual_source_dirty=false; fi

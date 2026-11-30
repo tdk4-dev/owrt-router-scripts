@@ -60,7 +60,7 @@ start() {
 	nft add table inet "$TABLE" &&
 		nft 'add chain inet xray_transparent dns_prerouting { type nat hook prerouting priority dstnat; policy accept; }' &&
 		nft 'add chain inet xray_transparent tproxy_prerouting { type filter hook prerouting priority mangle; policy accept; }' &&
-		nft 'add set inet xray_transparent bypass4 { type ipv4_addr; flags interval; }' &&
+		nft 'add set inet xray_transparent bypass4 { type ipv4_addr; flags interval; auto-merge; }' &&
 		nft 'add set inet xray_transparent vpn_ui_device_bypass4 { type ipv4_addr; flags interval; }' || {
 		stop >/dev/null 2>&1 || true
 		return 1
@@ -95,5 +95,7 @@ running() {
 }
 
 restart() {
-	stop && start
+	if . "${VPN_UI_ROOT_PREFIX:-}/usr/libexec/premier-router/transparent-routing.sh"; then
+		vpn_ui_restart_transparent
+	fi
 }
