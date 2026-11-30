@@ -1647,6 +1647,7 @@ parse_vless_url() {
   P_HOST="$(url_decode "$P_HOST")" || die_json "invalid VLESS endpoint encoding"
   P_NAME="$(url_decode "$fragment")" || die_json "invalid VLESS name encoding"
   [ -n "$P_NAME" ] || P_NAME="$P_HOST:$P_PORT"
+  P_FINGERPRINT=""
   parse_vless_query "$query"
 
   case "$P_NETWORK" in ''|raw) P_NETWORK=tcp ;; esac
@@ -2131,15 +2132,17 @@ render_vless_outbound() {
 }
 
 validate_vless_outbound() {
-  local cfg result=0
+  local work cfg result=0
   detect_xray_paths
-  cfg="$(mktemp "$RUNTIME_WORK/vless-check.XXXXXX")" || return 1
+  work="$(mktemp -d "$RUNTIME_WORK/vless-check.XXXXXX")" || return 1
+  cfg="$work/profile.json"
   {
     printf '{"outbounds":['
     render_vless_outbound
     printf ']}\n'
   } > "$cfg" && "$XRAY_BIN" run -test -format json -config "$cfg" >/dev/null 2>&1 || result=1
   rm -f "$cfg"
+  rmdir "$work"
   return "$result"
 }
 

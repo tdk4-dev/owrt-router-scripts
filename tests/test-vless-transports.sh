@@ -21,7 +21,8 @@ cat > "$WORK/xray" <<'MOCK'
 #!/bin/sh
 case "$1" in
   version) printf 'Xray %s synthetic\n' "$XRAY_TEST_VERSION" ;;
-  run) jq -e '.outbounds[0].protocol == "vless"' "$6" >/dev/null ;;
+  run) case "$6" in *.json) ;; *) exit 1 ;; esac
+       jq -e '.outbounds[0].protocol == "vless"' "$6" >/dev/null ;;
 esac
 MOCK
 chmod 700 "$WORK/xray"
@@ -49,6 +50,8 @@ roundtrip "type=xhttp&security=reality&mode=stream-one&path=%2Ftest%2Babc&$REALI
 roundtrip "type=xhttp&security=tls&mode=packet-up&alpn=h2%2Chttp%2F1.1&path=%2Fpacket&$TLS" '
   .streamSettings.xhttpSettings.mode == "packet-up" and
   .streamSettings.tlsSettings == {"serverName":"server.example.invalid","fingerprint":"chrome","alpn":["h2","http/1.1"]}'
+roundtrip "type=ws&security=tls&sni=server.example.invalid" '
+  .streamSettings.tlsSettings.fingerprint == "chrome"'
 roundtrip "type=ws&security=tls&host=web.example.invalid&path=%2Fsocket&alpn=http%2F1.1&$TLS" '
   .streamSettings.wsSettings == {"path":"/socket","host":"web.example.invalid"} and
   .streamSettings.tlsSettings.alpn == ["http/1.1"]'
