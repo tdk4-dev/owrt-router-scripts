@@ -85,6 +85,14 @@ if [ "$action" = upgrade ]; then
   [ "$projected_kib" -ge "$rollback_kib" ] || fail "overlay cannot reserve the exact Xray rollback"
 fi
 
+config=/etc/config/xray
+pending="$config-opkg"
+config_before="$(sha "$config")"
+safe_file "$config" || fail "Xray conffile is missing or unsafe"
+[ ! -e "$pending" ] && [ ! -L "$pending" ] || fail "resolve the existing Xray conffile artifact first"
+package_default_hash="$(tar -xzOf "$package" ./data.tar.gz |
+  tar -xzOf - ./etc/config/xray | sha256sum | awk '{print $1}')"
+
 if [ "$action" = upgrade ]; then
   opkg install "$package" || {
     opkg install --force-reinstall --force-downgrade "$old" ||
@@ -94,6 +102,12 @@ if [ "$action" = upgrade ]; then
 else
   opkg install --force-downgrade "$package" || fail "original dependency could not be reinstalled"
 fi
-[ "$(current_version)" = "$wanted" ] && [ "$(sha /usr/bin/xray)" = "$wanted_sha" ] ||
-  fail "installed Xray identity check failed"
+[ "$(current_version)" = "$wanted" ] && [ "$(sha /usr/bin/xray)" = "$wanted_sha" ] &&
+  [ "$(sha "$config")" = "$config_before" ] ||
+  fail "installed Xray dependency or conffile identity check failed"
+if [ -e "$pending" ]; then
+  safe_file "$pending" && [ "$(sha "$pending")" = "$package_default_hash" ] ||
+    fail "unexpected Xray conffile artifact"
+  rm "$pending"
+fi
 printf 'Installed and verified Xray %s on %s\n' "$wanted" "$target"

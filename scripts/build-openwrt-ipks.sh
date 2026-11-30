@@ -182,13 +182,25 @@ EOF
       "$xray_version" "$xray_amd64" "$xray_arm64" >> "$control_dir/preinst"
     cat >> "$control_dir/preinst" <<'EOF'
 if [ -z "$root_prefix" ]; then
-  xray_status="$(opkg status xray-core)"
+  # The outer opkg install holds its lock while executing preinst.
+  installed_xray="$(awk '
+    BEGIN { RS=""; FS="\n" }
+    {
+      name=version=status=""
+      for (i=1; i<=NF; i++) {
+        if ($i ~ /^Package: /) name=substr($i,10)
+        if ($i ~ /^Version: /) version=substr($i,10)
+        if ($i ~ /^Status: /) status=substr($i,9)
+      }
+      if (name == "xray-core" && status ~ / installed$/) print version
+    }
+  ' /usr/lib/opkg/status)"
   case "$(uname -m)" in
     x86_64) required_xray_hash="$required_xray_amd64" ;;
     aarch64) required_xray_hash="$required_xray_arm64" ;;
     *) exit 1 ;;
   esac
-  if ! printf '%s\n' "$xray_status" | grep -Fqx "Version: $required_xray_version" ||
+  if [ "$installed_xray" != "$required_xray_version" ] ||
     [ "$(sha256sum /usr/bin/xray 2>/dev/null | awk '{print $1}')" != "$required_xray_hash" ]; then
     printf '%s\n' 'Install the verified Xray dependency for this candidate before applying the Router UI IPKs.' >&2
     exit 1

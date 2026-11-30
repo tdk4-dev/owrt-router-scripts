@@ -5,7 +5,7 @@ import gzip
 import hashlib
 import io
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
 import tarfile
@@ -25,6 +25,13 @@ def entries(data):
 def archive(entries):
     result = io.BytesIO()
     with tarfile.open(fileobj=result, mode="w", format=tarfile.USTAR_FORMAT) as first:
+        parents = {str(parent) for filename in entries for parent in PurePosixPath(filename).parents
+                   if str(parent) != "."}
+        for directory in sorted(parents):
+            member = tarfile.TarInfo("./" + directory)
+            member.type = tarfile.DIRTYPE
+            member.mode = 0o755
+            first.addfile(member)
         for filename, (mode, data) in sorted(entries.items()):
             member = tarfile.TarInfo("./" + filename)
             member.mode = mode
