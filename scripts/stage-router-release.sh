@@ -274,8 +274,7 @@ SUPPORTED_TARGETS='["x86/64","mediatek/filogic"]'
 if [ "$APP_VERSION" = 0.7.12 ]; then
   [ "$RELEASE_CHANNEL" = stable ] || fail "0.7.12 uses the stable manifest channel"
   [ "$IMAGES_JSON" = '[]' ] || fail "0.7.12 is package-only"
-  SUPPORTED_OPENWRT='{"min":"24.10.5","max":"24.10.5"}'
-  SUPPORTED_TARGETS='["x86/64"]'
+  SUPPORTED_OPENWRT='{"min":"24.10.5","max":"24.10.8"}'
   TRANSITIONS_JSON='[{"source_version":"0.7.11","source_protocol":2,"mode":"package-v2"}]'
 elif [ "$APP_VERSION" = 0.7.12-rc.1 ] || [ "$APP_VERSION" = 0.7.12-rc.2 ]; then
   [ "$RELEASE_CHANNEL" = candidate ] && [ "$IMAGES_JSON" = '[]' ] ||
@@ -360,6 +359,21 @@ jq -n \
   }' | jq -S . > "$MANIFEST"
 "$USIGN_BIN" -S -m "$MANIFEST" -s "$SIGNING_KEY" \
   -x "$RELEASE_DIR/router-release-manifest.json.sig"
+
+if [ "$APP_VERSION" = 0.7.12 ]; then
+  need python3
+  xray_inputs="${ROUTER_UI_XRAY_INPUT_DIR:-$STAGE/xray-inputs}"
+  if [ -n "${ROUTER_UI_XRAY_INPUT_DIR:-}" ]; then
+    set --
+  else
+    set -- --fetch-missing
+  fi
+  python3 "$ROOT_DIR/scripts/build-xray-dependency.py" "$xray_inputs" "$STAGE/xray" \
+    "$RELEASE_DIR" "$RELEASE_PUBLIC_KEY" "$SIGNING_KEY" --usign "$USIGN_BIN" "$@" ||
+    fail "could not stage the signed Xray dependency set"
+  cp "$STAGE/xray/"* "$RELEASE_DIR/"
+  cp "$ROOT_DIR/scripts/apply-xray-dependency.sh" "$RELEASE_DIR/"
+fi
 
 POINTER="$RELEASE_DIR/$RELEASE_CHANNEL-channel.json"
 jq -n \

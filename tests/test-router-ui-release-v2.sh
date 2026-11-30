@@ -66,7 +66,7 @@ OUT_ROOT="$TMP_ROOT/stage-root" IPK_DIR="$TMP_ROOT/ipk-a" \
 if [ "$APP_VERSION" = 0.7.12 ]; then
   jq -e '
     .app_version == "0.7.12" and .package_version == "0.7.12-1" and .images == [] and
-    .supported_targets == ["x86/64"] and .supported_openwrt == {min:"24.10.5",max:"24.10.5"} and
+    .supported_targets == ["x86/64","mediatek/filogic"] and .supported_openwrt == {min:"24.10.5",max:"24.10.8"} and
     .transitions == [{source_version:"0.7.11",source_protocol:2,mode:"package-v2"}]
   ' "$TMP_ROOT/release/router-release-manifest.json" >/dev/null
 else

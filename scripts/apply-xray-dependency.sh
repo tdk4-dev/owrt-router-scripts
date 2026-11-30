@@ -21,15 +21,17 @@ for file in "$manifest" "$manifest.sig" "$candidate" "$candidate.sig" "$key"; do
 done
 usign -q -V -m "$candidate" -x "$candidate.sig" -p "$key" &&
   usign -q -V -m "$manifest" -x "$manifest.sig" -p "$key" || fail "signature verification failed"
-case "$(jsonfilter -i "$candidate" -e '@.app_version')" in
-  0.7.12-rc.1|0.7.12-rc.2) ;;
-  *) fail "unsupported Router UI candidate" ;;
+app_version="$(jsonfilter -i "$candidate" -e '@.app_version')"
+channel="$(jsonfilter -i "$candidate" -e '@.channel')"
+case "$app_version:$channel" in
+  0.7.12:stable|0.7.12-rc.1:candidate|0.7.12-rc.2:candidate) ;;
+  *) fail "unsupported Router UI release identity" ;;
 esac
-
 [ "$(get '@.candidate_manifest_sha256')" = "$(sha "$candidate")" ] &&
   [ "$(get '@.kind')" = router-ui-xray-dependency ] &&
   [ "$(get '@.schema_version')" = 1 ] &&
-  [ "$(jsonfilter -i "$candidate" -e '@.channel')" = candidate ] || fail "candidate manifest binding mismatch"
+  [ "$(get '@.source_commit')" = "$(jsonfilter -i "$candidate" -e '@.source_commit')" ] ||
+  fail "release manifest binding mismatch"
 
 # Read identifiers without sourcing /etc/openwrt_release.
 target="$(sed -n "s/^DISTRIB_TARGET='\([^']*\)'$/\1/p" /etc/openwrt_release)"
@@ -55,6 +57,36 @@ for role in upgrade rollback; do
     fail "IPK identity or integrity failure for $role"
 done
 
+# Share the default Router UI updater lock. None of the operations below takes
+# the application lock again, so opkg still manages its own separate lock.
+update_root=/root/premier-router-updates
+[ -d "$update_root" ] && [ ! -L "$update_root" ] &&
+  [ ! -L "$update_root/update.lock.guard" ] || fail "unsafe or missing updater state"
+exec 9>>"$update_root/update.lock.guard"
+flock -xn 9 || fail "another Router UI update or dependency operation is running"
+active="$update_root/active-transaction"
+if [ -e "$active" ] || [ -L "$active" ]; then
+  safe_file "$active" || fail "unsafe updater transaction pointer"
+  transaction="$(sed -n '1p' "$active")"
+  printf '%s\n' "$transaction" | grep -Eq '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$' ||
+    fail "invalid updater transaction pointer"
+  status_file="$update_root/$transaction/state.json"
+  safe_file "$status_file" || fail "missing updater journal"
+  case "$(jsonfilter -i "$status_file" -e '@.state')" in
+    committed|rolled_back|failed_before_mutation) ;;
+    *) fail "finish pending Router UI reboot validation or recovery first" ;;
+  esac
+fi
+
+xray_running() { /etc/init.d/xray running >/dev/null 2>&1; }
+transparent_running() {
+  [ "$(nft list chain inet xray_transparent tproxy_prerouting 2>/dev/null |
+    grep -c 'tproxy.*:12345')" -ge 2 ] &&
+    nft list chain inet xray_transparent dns_prerouting 2>/dev/null | grep -q 'redirect to :53' &&
+    ip -4 rule show 2>/dev/null | grep -Eq 'fwmark (0x0*1|1)(/0xffffffff)? .*lookup 100' &&
+    ip -4 route show table 100 2>/dev/null | grep -Eq '^local (default|0\.0\.0\.0/0) dev lo( |$)'
+}
+
 old="$directory/xray-core_${old_version}_$arch.ipk"
 new="$directory/xray-core_${new_version}_$arch.ipk"
 installed="$(current_version)"
@@ -65,53 +97,134 @@ esac
 app="$(cat /usr/share/vpn-ui/version)"
 [ "$app" = 0.7.11 ] || fail "establish the published Router UI 0.7.11 baseline before this dependency operation"
 wanted_sha="$(get "$base.$action.binary_sha256")"
-if [ "$installed" = "$wanted" ] && [ "$(sha /usr/bin/xray)" = "$wanted_sha" ]; then
-  printf 'Xray %s already verified on %s\n' "$wanted" "$target"
-  exit 0
+source_sha="$(get "$base.$source_role.binary_sha256")"
+current_hash="$(sha /usr/bin/xray)"
+config=/etc/config/xray
+pending="$config-opkg"
+safe_file "$config" || fail "Xray conffile is missing or unsafe"
+config_before="$(sha "$config")"
+guard=premier_xray_dependency
+guard_state=/var/run/premier-xray-dependency.state
+pair_hash="$(sha "$manifest")"
+guarded=false
+if [ -e "$guard_state" ] || [ -L "$guard_state" ]; then
+  safe_file "$guard_state" || fail "unsafe forwarding guard state"
+  read -r previous_pair previous_config was_xray was_tproxy extra < "$guard_state" ||
+    fail "could not read forwarding guard state"
+  [ "$previous_pair:$previous_config:$extra" = "$pair_hash:$config_before:" ] ||
+    fail "a prior dependency operation requires its exact signed pair and conffile"
+  case "$was_xray:$was_tproxy" in 0:0|1:0|0:1|1:1) ;; *) fail "invalid forwarding guard state" ;; esac
+  guarded=true
+else
+  ! nft list table inet "$guard" >/dev/null 2>&1 || fail "forwarding guard has no recorded pre-state"
+  was_xray=0
+  was_tproxy=0
+  xray_running && was_xray=1
+  nft list table inet xray_transparent >/dev/null 2>&1 && was_tproxy=1
 fi
-[ "$installed" = "$source" ] &&
-  [ "$(sha /usr/bin/xray)" = "$(get "$base.$source_role.binary_sha256")" ] ||
-  fail "installed Xray is outside the signed upgrade/rollback pair"
+
+if [ "$installed" = "$wanted" ] && [ "$current_hash" = "$wanted_sha" ]; then
+  replace=false
+  if [ "$guarded" = false ]; then
+    printf 'Xray %s already verified on %s\n' "$wanted" "$target"
+    exit 0
+  fi
+else
+  [ "$installed" = "$source" ] && [ "$current_hash" = "$source_sha" ] ||
+    fail "installed Xray is outside the signed upgrade/rollback pair"
+  replace=true
+fi
 
 # Budget for the complete replacement byte stream while the previous inode
 # can still exist. Keep the compressed inputs on a different filesystem.
-need="$(get "$base.$action.binary_size")"
-printf '%s\n' "$need" | grep -Eq '^[0-9]{1,9}$' || fail "invalid unpacked size"
-required_kib="$(( (need + 1023) / 1024 + 1024 ))"
-available_kib="$(df -Pk /overlay | awk 'END {print $4}')"
-[ "$available_kib" -ge "$required_kib" ] ||
-  fail "overlay has ${available_kib} KiB free, needs ${required_kib} KiB"
-if [ "$action" = upgrade ]; then
-  old_size="$(get "$base.rollback.binary_size")"
-  # Space after replacing the old executable must still accommodate its exact rollback.
-  projected_kib="$((available_kib - (need - old_size + 1023) / 1024))"
-  rollback_kib="$(((old_size + 1023) / 1024 + 1024))"
-  [ "$projected_kib" -ge "$rollback_kib" ] || fail "overlay cannot reserve the exact Xray rollback"
+if [ "$replace" = true ]; then
+  need="$(get "$base.$action.binary_size")"
+  printf '%s\n' "$need" | grep -Eq '^[0-9]{1,9}$' || fail "invalid unpacked size"
+  required_kib="$(( (need + 1023) / 1024 + 1024 ))"
+  sync
+  available_kib="$(df -Pk /overlay | awk 'END {print $4}')"
+  [ "$available_kib" -ge "$required_kib" ] ||
+    fail "overlay has ${available_kib} KiB free, needs ${required_kib} KiB"
+  if [ "$action" = upgrade ]; then
+    old_size="$(get "$base.rollback.binary_size")"
+    printf '%s\n' "$old_size" | grep -Eq '^[0-9]{1,9}$' || fail "invalid rollback size"
+    projected_kib="$((available_kib - (need - old_size + 1023) / 1024))"
+    rollback_kib="$(((old_size + 1023) / 1024 + 1024))"
+    [ "$projected_kib" -ge "$rollback_kib" ] || fail "overlay cannot reserve the exact Xray rollback"
+  fi
 fi
-
-config=/etc/config/xray
-pending="$config-opkg"
-config_before="$(sha "$config")"
-safe_file "$config" || fail "Xray conffile is missing or unsafe"
-[ ! -e "$pending" ] && [ ! -L "$pending" ] || fail "resolve the existing Xray conffile artifact first"
 package_default_hash="$(tar -xzOf "$package" ./data.tar.gz |
   tar -xzOf - ./etc/config/xray | sha256sum | awk '{print $1}')"
-
-if [ "$action" = upgrade ]; then
-  opkg install "$package" || {
-    opkg install --force-reinstall --force-downgrade "$old" ||
-      fail "installation and exact dependency recovery both failed"
-    fail "installation failed; original dependency was reinstalled"
-  }
+printf '%s\n' "$package_default_hash" | grep -Eq '^[0-9a-f]{64}$' || fail "invalid package conffile"
+clean_conffile_artifact() {
+  [ ! -L "$pending" ] || return 1
+  [ -e "$pending" ] || return 0
+  safe_file "$pending" && [ "$(sha "$pending")" = "$1" ] && rm "$pending"
+}
+if [ "$guarded" = true ]; then
+  clean_conffile_artifact "$package_default_hash" || fail "unexpected Xray conffile artifact"
 else
-  opkg install --force-downgrade "$package" || fail "original dependency could not be reinstalled"
+  [ ! -e "$pending" ] && [ ! -L "$pending" ] || fail "resolve the existing Xray conffile artifact first"
+fi
+
+if [ "$was_tproxy" = 1 ] || [ "$guarded" = true ]; then
+  if [ "$guarded" = false ]; then
+    printf '%s %s %s %s\n' "$pair_hash" "$config_before" "$was_xray" "$was_tproxy" > "$guard_state" ||
+      fail "could not save forwarding guard state"
+  fi
+  {
+    if nft list table inet "$guard" >/dev/null 2>&1; then
+      printf 'delete table inet %s\n' "$guard"
+    fi
+    printf 'add table inet %s\n' "$guard"
+    printf 'add chain inet %s block_forward { type filter hook forward priority -300; policy accept; }\n' "$guard"
+    printf 'add rule inet %s block_forward meta nfproto ipv4 iifname { "br-lan", "tailscale0" } counter drop\n' "$guard"
+  } | nft -f - || fail "could not arm forwarding guard"
+  guarded=true
+fi
+
+restore_services() {
+  if [ "$was_xray" = 1 ]; then
+    /etc/init.d/xray restart >&2 || return 1
+    for wait_step in 1 2 3 4 5; do
+      xray_running && break
+      sleep 1
+    done
+    xray_running || return 1
+  elif xray_running; then
+    /etc/init.d/xray stop >&2 && ! xray_running || return 1
+  fi
+  if [ "$was_tproxy" = 1 ]; then
+    transparent_running ||
+      /etc/init.d/xray-transparent start >&2 || return 1
+    transparent_running || return 1
+  fi
+}
+
+release_guard() {
+  if [ "$guarded" = true ]; then
+    nft delete table inet "$guard" && rm "$guard_state" || return 1
+  fi
+}
+
+if [ "$replace" = true ]; then
+  if [ "$action" = upgrade ]; then
+    if ! opkg install "$package"; then
+      opkg install --force-reinstall --force-downgrade "$old" &&
+        [ "$(current_version)" = "$old_version" ] && [ "$(sha /usr/bin/xray)" = "$source_sha" ] &&
+        [ "$(sha "$config")" = "$config_before" ] &&
+        clean_conffile_artifact "$package_default_hash" && restore_services && release_guard ||
+        fail "installation and exact dependency recovery failed"
+      fail "installation failed; original dependency and services were restored"
+    fi
+  else
+    opkg install --force-downgrade "$package" || fail "original dependency could not be reinstalled"
+  fi
 fi
 [ "$(current_version)" = "$wanted" ] && [ "$(sha /usr/bin/xray)" = "$wanted_sha" ] &&
   [ "$(sha "$config")" = "$config_before" ] ||
   fail "installed Xray dependency or conffile identity check failed"
-if [ -e "$pending" ]; then
-  safe_file "$pending" && [ "$(sha "$pending")" = "$package_default_hash" ] ||
-    fail "unexpected Xray conffile artifact"
-  rm "$pending"
-fi
+clean_conffile_artifact "$package_default_hash" || fail "unexpected Xray conffile artifact"
+restore_services || fail "could not recover the recorded Xray service state"
+release_guard || fail "could not remove the forwarding guard after service verification"
 printf 'Installed and verified Xray %s on %s\n' "$wanted" "$target"

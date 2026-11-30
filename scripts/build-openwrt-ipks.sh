@@ -174,7 +174,7 @@ fi
 case "$root_prefix" in ""|/*) ;; *) exit 1 ;; esac
 
 EOF
-  if [ "$APP_VERSION" = 0.7.12-rc.1 ] || [ "$APP_VERSION" = 0.7.12-rc.2 ]; then
+  if [ "${APP_VERSION%%-rc.*}" = 0.7.12 ]; then
     xray_version="$(jq -er .version "$ROOT_DIR/release/xray-core-lock.json")"
     xray_amd64="$(jq -er .architectures.x86_64.binary_sha256 "$ROOT_DIR/release/xray-core-lock.json")"
     xray_arm64="$(jq -er '.architectures["aarch64_cortex-a53"].binary_sha256' "$ROOT_DIR/release/xray-core-lock.json")"
@@ -202,7 +202,7 @@ if [ -z "$root_prefix" ]; then
   esac
   if [ "$installed_xray" != "$required_xray_version" ] ||
     [ "$(sha256sum /usr/bin/xray 2>/dev/null | awk '{print $1}')" != "$required_xray_hash" ]; then
-    printf '%s\n' 'Install the verified Xray dependency for this candidate before applying the Router UI IPKs.' >&2
+    printf '%s\n' 'Install the verified Xray dependency for this release before applying the Router UI IPKs.' >&2
     exit 1
   fi
 fi

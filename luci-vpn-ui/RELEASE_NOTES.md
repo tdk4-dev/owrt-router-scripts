@@ -1,50 +1,56 @@
-# Router UI 0.7.12 RC 2
+# Router UI 0.7.12
 
-The application version is `0.7.12-rc.2`. OpenWrt records the internal
-package version as `0.7.12~rc2-1`, with revision 1.
+Application version `0.7.12`, opkg package version `0.7.12-1`. This is a
+package-only update for OpenWrt 24.10.5–24.10.8 on x86/64 and
+mediatek/filogic.
 
 - VLESS profiles cover TCP/REALITY, XHTTP/REALITY stream-one, XHTTP/TLS
   packet-up, and WebSocket/TLS. The signed Xray dependency is 26.11.9.
-- TProxy merges overlapping IPv4 exclusions, including an endpoint address
-  already covered by a LAN subnet. Updates also repair the same set in
-  retained transparent-proxy init scripts.
-- The cold HTTPS check uses each saved profile while the active proxy
-  continues forwarding. The forwarding guard stays in place if TProxy
-  restart fails.
+- TProxy merges overlapping IPv4 exclusions, including endpoints inside an
+  excluded subnet. The update also repairs the set in retained init scripts.
+- A cold HTTPS check measures the selected profile without restarting the
+  active proxy. IPv4 forwarding stays guarded across a failed TProxy restart.
 
 ## Installation and recovery
 
-Use published Router UI 0.7.11 with updater protocol 2 as the baseline.
-For a legacy 0.7.9 installation, use the official 0.7.11 release installer
-first. Its signed manifest selects the 0.7.9 status-page compatibility
-adapter. Reboot and verify 0.7.11 before installing the Xray dependency
-and checking the RC in System > Update. The published 0.7.11 installer
-accepts an explicit target with `sh install-router-ui-release.sh 0.7.11`
-when obtained from the verified 0.7.11 release assets.
+The published 0.7.11 updater supports the three application IPKs only. This
+release uses a signed Xray preparation step, followed by **System > Update**
+on the stable channel. Keep the release assets and matching Xray rollback IPK
+available outside the router for the full lifecycle.
 
-An earlier local test build identifying itself as 0.7.12 sorts above this
-candidate. Run that build's recorded rollback to the signed 0.7.11 baseline,
-then verify the installed version and manifest before continuing.
+1. For 0.7.9, obtain the explicitly versioned published 0.7.11 installer and
+   signed assets. Use `sh install-router-ui-release.sh 0.7.11`, reboot, and
+   verify that the transaction is committed. A build from a private RC must
+   also return to the exact signed 0.7.11 baseline before this update.
+2. Obtain the 0.7.12 assets over authenticated HTTPS. Verify
+   `SHA256SUMS.sig` using the known production public key and verify the
+   listed hashes before running the installer. Stage only the architecture's
+   two Xray IPKs and both signed manifests on a non-overlay filesystem.
+   Run the verified dependency tool with the same trusted public key:
 
-The release stages the three Router UI IPKs and a separately signed,
-architecture-specific Xray dependency set. The signed dependency manifest
-binds both Xray IPKs to the exact Router UI manifest hash. Keep the target's
-two Xray IPKs and both signed manifests in temporary storage. Use the
-trusted lab signer public key with the dependency tool from this source:
+   ```sh
+   sh apply-xray-dependency.sh upgrade XRAY_ASSETS UI_MANIFEST TRUSTED_PUBLIC_KEY
+   ```
 
-```sh
-sh apply-xray-dependency.sh upgrade XRAY_ASSETS UI_MANIFEST TRUSTED_PUBLIC_KEY
-```
+   The tool verifies both signatures, exact IPK hashes, the installed
+   baseline binary, and available rollback space. If the original binary
+   differs from the signed rollback IPK, stop before updating. Keep an
+   independently authenticated exact recovery package for that baseline.
+3. In **System > Update**, check and apply 0.7.12. Confirm the transaction
+   after reboot. The application rejects installation with an unverified
+   Xray version or executable.
 
-Use **System > Update** on the candidate channel, complete the reboot,
-and check that the updater reached the committed state. To return to the
-published baseline, run the generated Router UI rollback first. Then run
-the same dependency tool with `rollback` to restore the original Xray package.
+For exact rollback, run the app transaction's recorded rollback to 0.7.11.
+Then run the same dependency tool with `rollback` and the same signed assets.
+After reboot verify the app manifest, the original Xray SHA-256, and the
+service state. If dependency preparation was completed and the app never
+installed, run the dependency rollback directly on 0.7.11.
 
-If a TProxy restart fails while forwarding is guarded, repair the service
-and retry its restart from the router's local management interface. A verified
-restart removes the guard. Management traffic addressed to the router uses
-the input hook throughout.
+If an interrupted Xray replacement leaves IPv4 forwarding guarded, use local
+management and retry with the exact same signed pair and saved conffile.
+Forwarding resumes after service verification. For test qualification use the
+isolated test signer and test discovery endpoint. Public release metadata and
+production key custody are independent.
 
 ---
 
