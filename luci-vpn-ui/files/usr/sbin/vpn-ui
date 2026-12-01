@@ -1891,12 +1891,15 @@ fetch_subscription_links() {
     die_json "subscription URL must contain a valid HTTPS hostname"
 
   # Bound disk writes even when neither the server nor curl knows the size in advance.
-  if ! (
-    set -o pipefail
-    curl -q --globoff -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 \
-      --max-time 45 --max-filesize "$max_bytes" -- "$url" |
-      head -c "$((max_bytes + 1))" > "$raw"
-  ) 2>/dev/null; then
+  # The private completion marker carries curl's status across a POSIX pipe.
+  local complete="$RUNTIME_WORK/sub-transfer-complete"
+  rm -f "$complete"
+  if ! {
+    if curl -q --globoff -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 \
+      --max-time 45 --max-filesize "$max_bytes" -- "$url"; then
+      : > "$complete"
+    fi
+  } 2>/dev/null | head -c "$((max_bytes + 1))" > "$raw" || [ ! -f "$complete" ]; then
     die_json "could not download subscription within the size limit"
   fi
   bytes="$(wc -c < "$raw")"
@@ -1918,7 +1921,7 @@ fetch_subscription_links() {
     }
     END { if (!count) exit 1 }
   ' "$input" > "$out" || die_json "subscription has no supported links or exceeds the profile limit"
-  rm -f "$raw" "$decoded" "$RUNTIME_WORK/sub-base64"
+  rm -f "$raw" "$decoded" "$RUNTIME_WORK/sub-base64" "$complete"
 }
 
 sync_subscription() {
