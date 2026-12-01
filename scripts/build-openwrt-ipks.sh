@@ -370,6 +370,25 @@ EOF
   cat "$ROOT_DIR/scripts/transparent-init-migration.sh" >> "$control_dir/postinst"
   if [ "$APP_VERSION" = 0.7.12 ]; then
     cat >> "$control_dir/postinst" <<'EOF'
+restore_source_cron_preimage() (
+  local rollback="$1" cron_dir=/etc/crontabs archive expected work
+  archive="$rollback/protected-state.tar.gz"
+  [ -f "$archive" ] && [ ! -L "$archive" ] &&
+    [ -f "$rollback/protected.sha256" ] && [ ! -L "$rollback/protected.sha256" ] || exit 1
+  expected="$(awk '$2 == "etc/crontabs/root" { print $1 }' "$rollback/protected.sha256")"
+  # A source with no root crontab needs no correction.
+  [ -n "$expected" ] || exit 0
+  [ -d "$cron_dir" ] && [ ! -L "$cron_dir" ] || exit 1
+  [ "$(tar -tzf "$archive" | grep -Fxc etc/crontabs/root)" -eq 1 ] || exit 1
+  work="$(mktemp -d "$cron_dir/.source-cron.XXXXXX")" || exit 1
+  trap 'rm -rf "$work"' EXIT
+  trap 'exit 1' HUP INT TERM
+  tar -xzpf "$archive" -C "$work" etc/crontabs/root &&
+    [ -f "$work/etc/crontabs/root" ] && [ ! -L "$work/etc/crontabs/root" ] &&
+    [ "$(sha256sum "$work/etc/crontabs/root" | awk '{print $1}')" = "$expected" ] &&
+    mv "$work/etc/crontabs/root" "$cron_dir/root"
+)
+
 attach_guarded_rollback_entrypoint() {
   local active directory transaction rollback tmp
   active=/root/premier-router-updates/active-transaction
@@ -397,6 +416,9 @@ attach_guarded_rollback_entrypoint() {
     rm -f "$tmp"
     return 1
   }
+  # 0.7.11's remove hook strips the managed cron lines before installing
+  # the candidate. Restore the exact journal preimage before validation.
+  restore_source_cron_preimage "$rollback" || return 1
   preserve_source_cron=1
 }
 EOF
