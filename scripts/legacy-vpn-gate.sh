@@ -10,10 +10,16 @@ legacy_gate_wrapper() {
 set -eu
 umask 077
 base='$1'
+guard="\$base/update.lock.guard"
+# The legacy TProxy init invokes this narrow kernel-rule sync itself while
+# dependency maintenance holds FD 9. Normal callers must still take the lock.
+if [ "\${1:-}" = device-bypass-sync ] && [ "\$#" -eq 1 ] &&
+  [ "\$(readlink "/proc/\$\$/fd/9" 2>/dev/null || true)" = "\$guard" ] && flock -n 9; then
+  exec /bin/sh "\$base/legacy-vpn-ui-0.7.11" "\$@"
+fi
 case "\${1:-status}" in
   version|status|vpn-summary|tailscale-status|update-*) ;;
   *)
-    guard="\$base/update.lock.guard"
     if [ -L "\$guard" ] || ! { [ ! -e "\$guard" ] || [ -f "\$guard" ]; }; then
       printf '%s\\n' '{"ok":false,"error":"Router UI maintenance lock is unsafe"}'
       exit 1

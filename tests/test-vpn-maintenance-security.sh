@@ -84,6 +84,15 @@ wait "$wrapper_pid"
 : > "$prefix/etc/premier-router/xray-dependency-state"
 if sh "$entry" select synthetic > "$work/blocked"; then exit 1; fi
 jq -e '.ok == false and (.error | contains("requires recovery"))' "$work/blocked" >/dev/null
+if [ -d /proc/$$/fd ]; then
+  (
+    exec 9>>"$base/update.lock.guard"
+    flock -n 9
+    [ "$(sh "$entry" device-bypass-sync)" = 'device-bypass-sync from 0.7.11' ]
+    if sh "$entry" xray off > "$work/blocked"; then exit 1; fi
+    jq -e '.ok == false and (.error | contains("another Router UI update"))' "$work/blocked" >/dev/null
+  )
+fi
 rm "$prefix/etc/premier-router/xray-dependency-state"
 legacy_gate_restore "$entry" "$base"
 legacy_gate_original_valid "$entry"
