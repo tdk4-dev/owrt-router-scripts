@@ -2217,6 +2217,57 @@ rollback_guard_finish() {
   vpn_guard_clear install && vpn_guard_clear rollback
 }
 
+# A rollback can restore the old updater before its journal reaches a terminal
+# state. OpenWrt runs this owned continuation before the old package's S05 hook.
+rollback_boot_script() {
+  cat <<EOF
+#!/bin/sh
+set -eu
+case "\${1:-}" in boot|start) ;; *) exit 0 ;; esac
+base=/root/premier-router-updates
+transaction=$J_TRANSACTION_ID
+[ "\$(sed -n '1p' "\$base/active-transaction")" = "\$transaction" ] || exit 1
+journal="\$base/\$transaction/state.json"
+[ -f "\$journal" ] && [ ! -L "\$journal" ] || exit 1
+case "\$(jsonfilter -i "\$journal" -e '@.state')" in
+  rollback_pending|rolling_back|rolled_back) ;;
+  *) exit 0 ;;
+esac
+resume="\$base/\$transaction/rollback.sh"
+[ -f "\$resume" ] && [ ! -L "\$resume" ] || exit 1
+exec /bin/sh "\$resume"
+EOF
+}
+
+rollback_boot_register() (
+  [ -z "$ROOT_PREFIX" ] || exit 0
+  [ "$PERSIST_ROOT" = /root/premier-router-updates ] || exit 1
+  local hook=/etc/rc.d/S04premier-router-rollback-resume work
+  [ -d /etc/rc.d ] && [ ! -L /etc/rc.d ] &&
+    regular_nonsymlink_file "$TXN_DIR/rollback.sh" || exit 1
+  umask 077
+  work="$(mktemp /etc/rc.d/.premier-rollback-resume.XXXXXX)" || exit 1
+  trap 'rm -f "$work"' EXIT
+  trap 'exit 1' HUP INT TERM
+  rollback_boot_script > "$work" || exit 1
+  if [ -e "$hook" ] || [ -L "$hook" ]; then
+    regular_nonsymlink_file "$hook" && cmp -s "$work" "$hook" || exit 1
+  else
+    chmod 700 "$work" && mv "$work" "$hook" || exit 1
+  fi
+  sync
+)
+
+rollback_boot_clear() {
+  [ -z "$ROOT_PREFIX" ] || return 0
+  local hook=/etc/rc.d/S04premier-router-rollback-resume
+  if [ -e "$hook" ] || [ -L "$hook" ]; then
+    regular_nonsymlink_file "$hook" &&
+      [ "$(rollback_boot_script)" = "$(cat "$hook")" ] && rm "$hook" || return 1
+    sync
+  fi
+}
+
 rollback_transaction() {
   local transaction="$1" ROLLBACK_GUARD_ARMED=false
   valid_transaction_id "$transaction" || return 1
@@ -2231,11 +2282,16 @@ rollback_transaction() {
   if [ "$J_STATE" = rolled_back ]; then
     services_match_wait || return 1
     if [ "$J_SOURCE_TYPE" = ipk ]; then validate_ipk_source; else validate_legacy_source; fi &&
-      rollback_guard_finish
+      rollback_guard_finish && rollback_boot_clear
     return $?
   fi
+  rollback_boot_register || {
+    set_error rollback recovery_hook_failed "could not persist the rollback boot continuation"
+    return 1
+  }
   J_ROLLBACK_STATUS=running
   set_state rolling_back || return 1
+  [ -n "$ROOT_PREFIX" ] || sync
   if [ "$J_SOURCE_TYPE" = ipk ]; then
     restore_ipks || {
       J_ROLLBACK_STATUS=failed
@@ -2298,6 +2354,7 @@ rollback_transaction() {
   }
   J_ROLLBACK_STATUS=succeeded
   set_state rolled_back || return 1
+  rollback_boot_clear || return 1
   quarantine_transaction
 }
 

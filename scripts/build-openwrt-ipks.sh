@@ -323,6 +323,17 @@ snapshot_transparent_init_prestate() {
 
 EOF
   cat "$ROOT_DIR/scripts/transparent-init-migration.sh" >> "$control_dir/preinst"
+  if [ "$APP_VERSION" = 0.7.12 ]; then
+    cat "$ROOT_DIR/scripts/legacy-vpn-gate.sh" >> "$control_dir/preinst"
+    cat >> "$control_dir/preinst" <<'EOF'
+if [ -z "$root_prefix" ] && [ "$(cat /usr/share/vpn-ui/version 2>/dev/null || true)" = 0.7.11 ]; then
+  legacy_gate_prepared /usr/sbin/vpn-ui /root/premier-router-updates || {
+    printf '%s\n' 'Run the signed Xray prerequisite to serialize VPN operations before applying 0.7.12.' >&2
+    exit 1
+  }
+fi
+EOF
+  fi
   cat >> "$control_dir/preinst" <<'EOF'
 transparent_init_check "$root_prefix/etc/init.d/xray-transparent" || {
   printf '%s\n' 'unsupported or unsafe transparent-proxy init; refusing migration' >&2

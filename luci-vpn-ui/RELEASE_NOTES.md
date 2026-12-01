@@ -41,7 +41,10 @@ available outside the router for the full lifecycle.
    ```
 
    The tool verifies both signatures, exact IPK hashes, the installed
-   baseline binary, and available rollback space. If the original binary
+   baseline binary, and available rollback space. It also serializes the
+   published 0.7.11 VPN helper with the updater and drains earlier VPN
+   mutations before any dependency change. The LuCI install verifies this
+   preparation against the exact release manifest. If the original binary
    differs from the signed rollback IPK, stop before updating. Keep an
    independently authenticated exact recovery package for that baseline.
 3. In **System > Update**, check and apply 0.7.12. Confirm the transaction
@@ -55,8 +58,11 @@ service state. If dependency preparation was completed and the app never
 installed, run the dependency rollback directly on 0.7.11.
 
 If an interrupted Xray replacement leaves IPv4 forwarding guarded, use local
-management and retry with the exact same signed pair and saved conffile.
-Forwarding resumes after service verification. For test qualification use the
+management and retry with the exact same signed pair and saved conffile. The
+recorded operation can reinstall the signed package even if the interrupted
+write left an incomplete ELF. Forwarding resumes after service verification.
+An application rollback interrupted after reinstating 0.7.11 resumes through
+its retained supervisor on the next boot. For test qualification use the
 isolated test signer and test discovery endpoint. Public release metadata and
 production key custody are independent.
 

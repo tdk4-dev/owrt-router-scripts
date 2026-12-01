@@ -8,6 +8,11 @@ if ! command -v vpn_guard_arm >/dev/null 2>&1; then
   . "$(dirname "$0")/../luci-vpn-ui/files/usr/libexec/premier-router/maintenance-guard.sh"
 fi
 
+# LEGACY_VPN_GATE_LIBRARY
+if ! command -v legacy_gate_install >/dev/null 2>&1; then
+  . "$(dirname "$0")/legacy-vpn-gate.sh"
+fi
+
 fail() { printf 'Xray dependency: %s\n' "$*" >&2; exit 1; }
 sha() { sha256sum "$1" | awk '{print $1}'; }
 get() { jsonfilter -i "$manifest" -e "$1"; }
@@ -123,9 +128,15 @@ case "$action" in
 esac
 app="$(cat /usr/share/vpn-ui/version)"
 [ "$app" = 0.7.11 ] || fail "establish the published Router UI 0.7.11 baseline before this dependency operation"
+legacy_gate_install /usr/sbin/vpn-ui "$update_root" /proc ||
+  fail "the published 0.7.11 VPN helper could not be serialized; let in-flight VPN operations finish and retry"
 wanted_sha="$(get "$base.$action.binary_sha256")"
 source_sha="$(get "$base.$source_role.binary_sha256")"
-current_hash="$(sha /usr/bin/xray)"
+current_hash=""
+if [ -e /usr/bin/xray ] || [ -L /usr/bin/xray ]; then
+  safe_file /usr/bin/xray || fail "unsafe installed Xray executable"
+  current_hash="$(sha /usr/bin/xray)"
+fi
 config=/etc/config/xray
 pending="$config-opkg"
 safe_file "$config" || fail "Xray conffile is missing or unsafe"
@@ -152,12 +163,21 @@ fi
 if [ "$installed" = "$wanted" ] && [ "$current_hash" = "$wanted_sha" ]; then
   replace=false
   if [ "$guarded" = false ]; then
+    if [ "$action" = upgrade ]; then
+      legacy_gate_record "$update_root" "$(sha "$candidate")" || fail "could not record the prepared migration"
+    else
+      legacy_gate_restore /usr/sbin/vpn-ui "$update_root" || fail "could not restore the published VPN helper"
+    fi
     printf 'Xray %s already verified on %s\n' "$wanted" "$target"
     exit 0
   fi
 else
-  [ "$installed" = "$source" ] && [ "$current_hash" = "$source_sha" ] ||
-    fail "installed Xray is outside the signed upgrade/rollback pair"
+  if [ "$guarded" = false ]; then
+    [ "$installed" = "$source" ] && [ "$current_hash" = "$source_sha" ] ||
+      fail "installed Xray is outside the signed upgrade/rollback pair"
+  fi
+  # Only an operation that saved this exact signed pair and conffile may
+  # recover a partially written package whose version or ELF is incomplete.
   replace=true
 fi
 
@@ -193,14 +213,15 @@ else
   [ ! -e "$pending" ] && [ ! -L "$pending" ] || fail "resolve the existing Xray conffile artifact first"
 fi
 
-if [ "$was_tproxy" = 1 ] || [ "$guarded" = true ]; then
-  if [ "$guarded" = false ]; then
-    state_temp="$(mktemp "${guard_state}.XXXXXX")" || fail "could not stage forwarding guard state"
-    printf '%s %s %s %s\n' "$pair_hash" "$config_before" "$was_xray" "$was_tproxy" > "$state_temp" &&
-      mv "$state_temp" "$guard_state" || fail "could not save forwarding guard state"
-  fi
+resuming="$guarded"
+if [ "$guarded" = false ]; then
+  state_temp="$(mktemp "${guard_state}.XXXXXX")" || fail "could not stage forwarding guard state"
+  printf '%s %s %s %s\n' "$pair_hash" "$config_before" "$was_xray" "$was_tproxy" > "$state_temp" &&
+    mv "$state_temp" "$guard_state" || fail "could not save forwarding guard state"
+  sync
+fi
+if [ "$was_tproxy" = 1 ] || vpn_guard_active dependency; then
   vpn_guard_arm dependency || fail "could not persist and arm the forwarding guard"
-  guarded=true
 fi
 
 restore_services() {
@@ -222,18 +243,21 @@ restore_services() {
 }
 
 release_guard() {
-  if [ "$guarded" = true ]; then
-    vpn_guard_clear dependency && rm "$guard_state" || return 1
-  fi
+  vpn_guard_clear dependency && rm "$guard_state" || return 1
+  sync
 }
 
 if [ "$replace" = true ]; then
-  if [ "$action" = upgrade ]; then
+  if [ "$resuming" = true ]; then
+    opkg install --force-reinstall --force-downgrade "$package" ||
+      fail "could not resume the exact signed Xray dependency operation"
+  elif [ "$action" = upgrade ]; then
     if ! opkg install "$package"; then
       opkg install --force-reinstall --force-downgrade "$old" &&
         [ "$(current_version)" = "$old_version" ] && [ "$(sha /usr/bin/xray)" = "$source_sha" ] &&
         [ "$(sha "$config")" = "$config_before" ] &&
-        clean_conffile_artifact "$package_default_hash" && restore_services && release_guard ||
+        clean_conffile_artifact "$package_default_hash" && restore_services && release_guard &&
+        legacy_gate_restore /usr/sbin/vpn-ui "$update_root" ||
         fail "installation and exact dependency recovery failed"
       fail "installation failed; original dependency and services were restored"
     fi
@@ -247,4 +271,9 @@ fi
 clean_conffile_artifact "$package_default_hash" || fail "unexpected Xray conffile artifact"
 restore_services || fail "could not recover the recorded Xray service state"
 release_guard || fail "could not remove the forwarding guard after service verification"
+if [ "$action" = rollback ]; then
+  legacy_gate_restore /usr/sbin/vpn-ui "$update_root" || fail "could not restore the published VPN helper"
+else
+  legacy_gate_record "$update_root" "$(sha "$candidate")" || fail "could not record the prepared migration"
+fi
 printf 'Installed and verified Xray %s on %s\n' "$wanted" "$target"

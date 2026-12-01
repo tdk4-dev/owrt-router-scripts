@@ -47,3 +47,56 @@ done
 wait "$holder"
 trap 'rm -rf "$work"' EXIT
 printf '%s\n' 'Explicit proxy listen and destination policy and updater/VPN lock contention tests passed'
+
+# Simulate a published entrypoint that was already running when the gate lands.
+. "$root/scripts/legacy-vpn-gate.sh"
+base="$prefix/root/premier-router-updates"
+entry="$prefix/usr/sbin/vpn-ui"
+proc="$prefix/proc"
+mkdir -p "$(dirname "$entry")" "$proc/123" "$prefix/etc/premier-router"
+cat > "$entry" <<'LEGACY'
+#!/bin/sh
+printf '%s\n' "${1:-status} from 0.7.11"
+LEGACY
+chmod 755 "$entry"
+LEGACY_VPN_UI_SHA256="$(legacy_gate_hash "$entry")"
+printf '/bin/sh\000%s\000select\000synthetic\000' "$entry" > "$proc/123/cmdline"
+(
+  exec 9>>"$base/update.lock.guard"
+  flock -n 9
+  legacy_gate_install "$entry" "$base" "$proc"
+  : > "$work/drained"
+) &
+wrapper_pid=$!
+for n in 1 2 3 4 5 6 7 8 9 10; do
+  legacy_gate_ready "$entry" "$base" && break
+  sleep 0.1
+done
+legacy_gate_ready "$entry" "$base"
+[ ! -e "$work/drained" ]
+if sh "$entry" select synthetic > "$work/blocked"; then exit 1; fi
+jq -e '.ok == false and (.error | contains("another Router UI update"))' "$work/blocked" >/dev/null
+[ "$(sh "$entry" version)" = 'version from 0.7.11' ]
+rm "$proc/123/cmdline"
+wait "$wrapper_pid"
+[ -f "$work/drained" ]
+[ "$(sh "$entry" select synthetic)" = 'select from 0.7.11' ]
+: > "$prefix/etc/premier-router/xray-dependency-state"
+if sh "$entry" select synthetic > "$work/blocked"; then exit 1; fi
+jq -e '.ok == false and (.error | contains("requires recovery"))' "$work/blocked" >/dev/null
+rm "$prefix/etc/premier-router/xray-dependency-state"
+legacy_gate_restore "$entry" "$base"
+legacy_gate_original_valid "$entry"
+printf '%s\n' 'Published VPN handoff drains old calls, rejects concurrent mutations and restores exact bytes'
+
+VPN_UI_UPDATE_SOURCE_ONLY=1 \
+  VPN_UI_UPDATE_LIB="$root/luci-vpn-ui/files/usr/libexec/premier-router/update-lib.sh" \
+  . "$root/luci-vpn-ui/files/usr/sbin/vpn-ui-update"
+J_TRANSACTION_ID=20261201T120000Z-0000000000000001
+rollback_boot_script > "$work/resume"
+sh -n "$work/resume"
+sh "$work/resume" stop
+grep -Fxq 'transaction=20261201T120000Z-0000000000000001' "$work/resume"
+grep -Fq 'exec /bin/sh "$resume"' "$work/resume"
+grep -Fq 'rollback_pending|rolling_back|rolled_back' "$work/resume"
+printf '%s\n' 'Rollback boot continuation pins the active transaction and dispatches the retained supervisor'
