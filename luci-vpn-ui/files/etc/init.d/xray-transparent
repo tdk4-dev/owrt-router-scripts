@@ -88,6 +88,9 @@ start() {
 		stop >/dev/null 2>&1 || true
 		return 1
 	}
+	# The updater may still hold the lock. The scheduled VPN task retries after
+	# it is released, once this same kernel postcondition remains satisfied.
+	"${VPN_UI_ROOT_PREFIX:-}/usr/sbin/vpn-ui" reconcile-forwarding >/dev/null 2>&1 || true
 }
 
 running() {

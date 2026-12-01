@@ -372,7 +372,16 @@ if [ "$APP_VERSION" = 0.7.12 ]; then
     "$RELEASE_DIR" "$RELEASE_PUBLIC_KEY" "$SIGNING_KEY" --usign "$USIGN_BIN" "$@" ||
     fail "could not stage the signed Xray dependency set"
   cp "$STAGE/xray/"* "$RELEASE_DIR/"
-  cp "$ROOT_DIR/scripts/apply-xray-dependency.sh" "$RELEASE_DIR/"
+  guard_lib="$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/maintenance-guard.sh"
+  awk -v lib="$guard_lib" '
+    $0 == "# MAINTENANCE_GUARD_LIBRARY" {
+      while ((getline line < lib) > 0) print line
+      close(lib)
+      next
+    }
+    { print }
+  ' "$ROOT_DIR/scripts/apply-xray-dependency.sh" > "$RELEASE_DIR/apply-xray-dependency.sh"
+  chmod 755 "$RELEASE_DIR/apply-xray-dependency.sh"
 fi
 
 POINTER="$RELEASE_DIR/$RELEASE_CHANNEL-channel.json"

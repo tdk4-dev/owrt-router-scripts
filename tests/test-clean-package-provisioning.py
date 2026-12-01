@@ -114,10 +114,13 @@ p.write_text('\\n'.join(lines)+'\\n')
         cgi = (ROOT / 'image-overlay/www/cgi-bin/firstboot-setup').read_text().replace(
             'STATE_DIR="/etc/firstboot-wizard"', 'STATE_DIR="' + str(state) + '"')
         p.write_text(cgi)
-        r = subprocess.run(['sh', str(p)], env=dict(self.env, QUERY_STRING='action=apply', CONTENT_LENGTH='0'),
-                           capture_output=True, text=True)
-        self.assertIn('authenticated LuCI', r.stdout)
-        self.assertIn('"ok":false', r.stdout)
+        for action in ('bootstrap', 'apply'):
+            r = subprocess.run(['sh', str(p)], env=dict(self.env, QUERY_STRING='action=' + action,
+                                                        CONTENT_LENGTH='0'),
+                               capture_output=True, text=True, check=True)
+            self.assertIn('authenticated LuCI', r.stdout)
+            self.assertIn('"ok":false', r.stdout)
+        self.assertFalse((state / 'complete').exists())
         (state / 'complete').write_text('existing completion')
         p.write_text(preinst); subprocess.run(['sh', str(p)], check=True)
         self.assertEqual((state / 'complete').read_text(), 'existing completion')

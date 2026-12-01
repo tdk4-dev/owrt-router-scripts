@@ -27,8 +27,8 @@ NFT_FAMILY="inet"
 NFT_TABLE="xray_transparent"
 NFT_DEVICE_BYPASS_SET="vpn_ui_device_bypass4"
 DEFAULT_XRAY_DATADIR="/usr/share/xray"
-XRAY_ACCESS_LOG="/tmp/xray-access.log"
-XRAY_ERROR_LOG="/tmp/xray-error.log"
+XRAY_ACCESS_LOG="$RUNTIME_DIR/xray-access.log"
+XRAY_ERROR_LOG="$RUNTIME_DIR/xray-error.log"
 XRAY_ACCESS_LOG_MAX_BYTES=1048576
 XRAY_ACCESS_LOG_KEEP_BYTES=262144
 XRAY_ERROR_LOG_MAX_BYTES=262144
@@ -56,7 +56,7 @@ OWNERSHIP_DOMAIN_INDEX=""
 OWNERSHIP_IP_INDEX=""
 UPDATE_MUTATIONS_ALLOWED=true
 UPDATE_MUTATION_BLOCK_REASON=""
-OVERLAY_LOCK_TOKEN=""
+OVERLAY_LOCK_HELD=false
 OVERLAY_TRANSACTION=""
 OVERLAY_OPERATION=""
 OVERLAY_CONFIG_PATH=""
@@ -507,6 +507,42 @@ update_mutation_status() {
 
 require_update_committed_for_mutation() {
   update_mutation_status || die_json "$UPDATE_MUTATION_BLOCK_REASON"
+}
+
+mutation_lock_acquire() {
+  local guard="${VPN_UI_UPDATE_LOCK:-$UPDATE_PERSIST_ROOT/update.lock}.guard"
+  [ ! -L "$UPDATE_PERSIST_ROOT" ] &&
+    (umask 077; mkdir -p "$UPDATE_PERSIST_ROOT") ||
+    die_json "could not initialize Router UI maintenance lock"
+  [ ! -L "$guard" ] && { [ ! -e "$guard" ] || [ -f "$guard" ]; } ||
+    die_json "unsafe Router UI maintenance lock"
+  exec 7>>"$guard"
+  flock -n 7 || die_json "another Router UI update or VPN operation is running"
+  require_update_committed_for_mutation
+}
+
+clear_restart_guard() {
+  if nft list table inet premier_xray_restart >/dev/null 2>&1; then
+    nft delete table inet premier_xray_restart || return 1
+  fi
+}
+
+reconcile_install_guard() {
+  local lib="${ROOT_PREFIX}/usr/libexec/premier-router/maintenance-guard.sh"
+  [ -r "$lib" ] || return 0
+  . "$lib"
+  vpn_guard_active install || return 0
+  detect_xray_paths
+  service_running "$XRAY_SERVICE" && transparent_running || return 1
+  vpn_guard_clear install
+}
+
+clear_verified_maintenance_guards() {
+  local lib="${ROOT_PREFIX}/usr/libexec/premier-router/maintenance-guard.sh"
+  [ -r "$lib" ] || return 0
+  . "$lib"
+  vpn_guard_clear dependency && vpn_guard_clear rollback && vpn_guard_clear install || return 1
+  rm -f "${ROOT_PREFIX}/etc/premier-router/xray-dependency-state"
 }
 
 discover_active_xray_config() {
@@ -1104,11 +1140,10 @@ overlay_lock_live() {
 }
 
 overlay_lock_release() {
-  [ -n "${OVERLAY_LOCK_TOKEN:-}" ] || return 0
-  [ "$(overlay_lock_owner_field token)" = "$OVERLAY_LOCK_TOKEN" ] || return 1
-  rm -f "$OWNERSHIP_LOCK_DIR/owner"
-  rmdir "$OWNERSHIP_LOCK_DIR"
-  OVERLAY_LOCK_TOKEN=""
+  [ "$OVERLAY_LOCK_HELD" = true ] || return 0
+  flock -u 8 || return 1
+  exec 8>&-
+  OVERLAY_LOCK_HELD=false
 }
 
 overlay_lock_age() {
@@ -1128,7 +1163,7 @@ overlay_process_cleanup() {
     esac
     OVERLAY_CANDIDATE=""
   fi
-  if [ -n "${OVERLAY_LOCK_TOKEN:-}" ]; then
+  if [ "$OVERLAY_LOCK_HELD" = true ]; then
     overlay_cleanup_transactions 2>/dev/null || true
     overlay_lock_release || true
   fi
@@ -1140,44 +1175,40 @@ overlay_process_cleanup() {
 }
 
 overlay_lock_acquire() {
-  local token start owner_tmp age
-  [ ! -L "$OWNERSHIP_TXN_ROOT" ] || return 1
-  mkdir -p "$OWNERSHIP_TXN_ROOT" || return 1
-  chmod 700 "$OWNERSHIP_TXN_ROOT" || return 1
-  if ! mkdir "$OWNERSHIP_LOCK_DIR" 2>/dev/null; then
-    [ -d "$OWNERSHIP_LOCK_DIR" ] && [ ! -L "$OWNERSHIP_LOCK_DIR" ] &&
-      [ ! -L "$OWNERSHIP_LOCK_DIR/owner" ] || return 1
-    if [ ! -f "$OWNERSHIP_LOCK_DIR/owner" ]; then
-      age="$(overlay_lock_age)" || return 1
-      [ "$age" -ge 30 ] || return 1
-    fi
-    overlay_lock_live && return 1
-    rm -f "$OWNERSHIP_LOCK_DIR/owner"
-    rmdir "$OWNERSHIP_LOCK_DIR" 2>/dev/null || return 1
-    mkdir "$OWNERSHIP_LOCK_DIR" || return 1
-  fi
-  chmod 700 "$OWNERSHIP_LOCK_DIR" || return 1
-  start="$(overlay_process_start_id $$)"
-  [ -n "$start" ] || { rmdir "$OWNERSHIP_LOCK_DIR"; return 1; }
-  token="$(printf '%s:%s:%s' "$(date -u '+%Y%m%dT%H%M%SZ')" $$ "$start" |
-    sha256sum | awk '{print $1}')"
-  owner_tmp="$OWNERSHIP_LOCK_DIR/.owner.$$"
-  if ! {
-    printf 'token=%s\n' "$token"
-    printf 'pid=%s\n' $$
-    printf 'boot_id=%s\n' "$(overlay_boot_id)"
-    printf 'start_id=%s\n' "$start"
-  } > "$owner_tmp" || ! chmod 600 "$owner_tmp" ||
-    ! mv "$owner_tmp" "$OWNERSHIP_LOCK_DIR/owner"; then
-    rm -f "$owner_tmp"
-    rmdir "$OWNERSHIP_LOCK_DIR" 2>/dev/null || true
+  local guard="$OWNERSHIP_TXN_ROOT/lock.guard"
+  [ "$OVERLAY_LOCK_HELD" = false ] && [ ! -L "$OWNERSHIP_TXN_ROOT" ] || return 1
+  (umask 077; mkdir -p "$OWNERSHIP_TXN_ROOT") &&
+    chmod 700 "$OWNERSHIP_TXN_ROOT" || return 1
+  [ ! -L "$guard" ] && { [ ! -e "$guard" ] || [ -f "$guard" ]; } || return 1
+  exec 8>>"$guard"
+  if ! flock -n 8; then
+    exec 8>&-
     return 1
   fi
-  OVERLAY_LOCK_TOKEN="$token"
+  OVERLAY_LOCK_HELD=true
+  # A pre-upgrade worker can still own the old marker. Look at it only while
+  # holding the stable inode, and never unlink the inode during recovery.
+  if [ -e "$OWNERSHIP_LOCK_DIR" ] || [ -L "$OWNERSHIP_LOCK_DIR" ]; then
+    if ! overlay_remove_stale_legacy_lock; then
+      overlay_lock_release
+      return 1
+    fi
+  fi
   if [ "${PREMIER_ROUTER_HOST_TEST:-0}" = 1 ] &&
     printf '%s' "${VPN_UI_TEST_ADOPT_HOLD_AFTER_LOCK:-}" | grep -Eq '^[1-9][0-9]*$'; then
     sleep "$VPN_UI_TEST_ADOPT_HOLD_AFTER_LOCK"
   fi
+}
+
+overlay_remove_stale_legacy_lock() {
+  [ -d "$OWNERSHIP_LOCK_DIR" ] && [ ! -L "$OWNERSHIP_LOCK_DIR" ] &&
+    [ ! -L "$OWNERSHIP_LOCK_DIR/owner" ] || return 1
+  if [ ! -f "$OWNERSHIP_LOCK_DIR/owner" ]; then
+    [ "$(overlay_lock_age)" -ge 30 ] || return 1
+  fi
+  overlay_lock_live && return 1
+  rm -f "$OWNERSHIP_LOCK_DIR/owner" &&
+    rmdir "$OWNERSHIP_LOCK_DIR" 2>/dev/null
 }
 
 overlay_journal_write() {
@@ -1883,11 +1914,28 @@ subscription_id_from_url() {
 }
 
 subscription_name_from_url() {
-  local value="$1"
-  value="${value#*://}"
-  value="${value%%/*}"
-  value="${value%%\?*}"
-  printf '%s' "$value"
+  local authority host rest port
+  case "$1" in https://*) authority="${1#https://}" ;; *) return 1 ;; esac
+  authority="${authority%%[/?#]*}"
+  authority="${authority##*@}"
+  case "$authority" in
+    '['*']'*)
+      host="${authority%%]*}]"
+      rest="${authority#"$host"}"
+      printf '%s\n' "$host" | LC_ALL=C grep -Eq '^\[[0-9A-Fa-f:.]+\]$' || return 1
+      ;;
+    *)
+      host="${authority%%:*}"
+      rest="${authority#"$host"}"
+      [ "${#host}" -le 253 ] &&
+        printf '%s\n' "$host" | LC_ALL=C grep -Eq '^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.?$' || return 1
+      ;;
+  esac
+  if [ -n "$rest" ]; then
+    port="${rest#:}"
+    [ "$rest" = ":$port" ] && printf '%s\n' "$port" | grep -Eq '^[0-9]{1,5}$' || return 1
+  fi
+  printf '%s' "${host%.}" | LC_ALL=C tr 'A-Z' 'a-z'
 }
 
 write_subscription_file() {
@@ -1918,71 +1966,61 @@ load_subscription_file() {
   # shellcheck disable=SC1090
   [ ! -L "$SUBSCRIPTION_DIR" ] && [ -f "$file" ] && [ ! -L "$file" ] || return 1
   valid_config_id "$(basename "$file" .conf)" || return 1
-  . "$file"
+  . "$file" || return 1
+  S_NAME="$(subscription_name_from_url "$S_URL")" || S_NAME='HTTPS subscription'
 }
 
 decode_base64_file() {
-  local src="$1"
-  local dst="$2"
-
-  awk '
-    BEGIN {
-      alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-      data = ""
-    }
-    {
-      gsub(/[ \t\r\n]/, "", $0)
-      gsub(/-/, "+", $0)
-      gsub(/_/, "/", $0)
-      data = data $0
-    }
-    END {
-      for (i = 1; i <= length(data); i += 4) {
-        c1 = substr(data, i, 1)
-        c2 = substr(data, i + 1, 1)
-        c3 = substr(data, i + 2, 1)
-        c4 = substr(data, i + 3, 1)
-        v1 = index(alphabet, c1) - 1
-        v2 = index(alphabet, c2) - 1
-        v3 = c3 == "=" || c3 == "" ? 0 : index(alphabet, c3) - 1
-        v4 = c4 == "=" || c4 == "" ? 0 : index(alphabet, c4) - 1
-        if (v1 < 0 || v2 < 0 || v3 < 0 || v4 < 0) exit 2
-        printf "%c", int(v1 * 4 + v2 / 16)
-        if (c3 != "=" && c3 != "") printf "%c", int((v2 % 16) * 16 + v3 / 4)
-        if (c4 != "=" && c4 != "") printf "%c", int((v3 % 4) * 64 + v4)
-      }
-    }
-  ' "$src" > "$dst"
+  local source="$1" output="$2" normalized="$RUNTIME_WORK/sub-base64"
+  local bytes
+  LC_ALL=C tr -d '[:space:]' < "$source" | tr '_-' '/+' > "$normalized" || return 1
+  bytes="$(wc -c < "$normalized")"
+  case "$((bytes % 4))" in
+    0) ;;
+    2) printf '==' >> "$normalized" ;;
+    3) printf '=' >> "$normalized" ;;
+    *) return 1 ;;
+  esac
+  base64 -d < "$normalized" > "$output"
 }
 
 fetch_subscription_links() {
-  local url="$1"
-  local out="$2"
-  local raw="$RUNTIME_WORK/sub-raw.$$"
-  local bytes
+  local url="$1" out="$2"
+  local raw="$RUNTIME_WORK/sub-raw" decoded="$RUNTIME_WORK/sub-decoded" input bytes
+  local max_bytes=1048576
 
-  case "$url" in
-    https://*) ;;
-    *) die_json "subscription URL must use https://" ;;
-  esac
+  [ "${#url}" -le 8192 ] && subscription_name_from_url "$url" >/dev/null ||
+    die_json "subscription URL must contain a valid HTTPS hostname"
 
-  curl -fsSL --proto '=https' --connect-timeout 10 --max-time 45 "$url" -o "$raw" ||
-    die_json "could not download subscription"
-  bytes="$(wc -c < "$raw" | tr -d ' ')"
-  [ "$bytes" -gt 0 ] && [ "$bytes" -le 1048576 ] || {
-    rm -f "$raw"
-    die_json "subscription response size is invalid"
-  }
-
-  if grep -q '^vless://' "$raw" 2>/dev/null; then
-    cp "$raw" "$out"
-  elif decode_base64_file "$raw" "$out" 2>/dev/null && grep -q '^vless://' "$out" 2>/dev/null; then
-    :
-  else
-    rm -f "$raw" "$out"
-    die_json "subscription did not contain supported VLESS links"
+  # Bound disk writes even when neither the server nor curl knows the size in advance.
+  if ! (
+    set -o pipefail
+    curl -q --globoff -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 \
+      --max-time 45 --max-filesize "$max_bytes" -- "$url" |
+      head -c "$((max_bytes + 1))" > "$raw"
+  ) 2>/dev/null; then
+    die_json "could not download subscription within the size limit"
   fi
-  rm -f "$raw"
+  bytes="$(wc -c < "$raw")"
+  [ "$bytes" -gt 0 ] && [ "$bytes" -le "$max_bytes" ] ||
+    die_json "subscription response size is invalid"
+
+  input="$raw"
+  if ! grep -Eq '^[[:space:]]*vless(://|%3[aA])' "$raw"; then
+    decode_base64_file "$raw" "$decoded" 2>/dev/null ||
+      die_json "subscription did not contain supported VLESS links"
+    input="$decoded"
+  fi
+  # Reject before profile parsing or state changes. Counting invalid candidates
+  # too keeps work bounded even when the response has no usable profiles.
+  LC_ALL=C awk '
+    /^[[:space:]]*vless(:\/\/|%3[aA])/ {
+      if (++count > 64 || length($0) > 8192) exit 1
+      print
+    }
+    END { if (!count) exit 1 }
+  ' "$input" > "$out" || die_json "subscription has no supported links or exceeds the profile limit"
+  rm -f "$raw" "$decoded" "$RUNTIME_WORK/sub-base64"
 }
 
 sync_subscription() {
@@ -2171,8 +2209,8 @@ EOF
 {
   "log": {
     "loglevel": "warning",
-    "access": "/tmp/xray-access.log",
-    "error": "/tmp/xray-error.log"
+    "access": $(json_string "$XRAY_ACCESS_LOG"),
+    "error": $(json_string "$XRAY_ERROR_LOG")
   },
   "dns": {
     "servers": ["1.1.1.1", "1.0.0.1", "8.8.8.8"],
@@ -2181,24 +2219,24 @@ EOF
   "inbounds": [
     {
       "tag": "socks-in",
-      "listen": "$LAN_IP",
+      "listen": "127.0.0.1",
       "port": 11808,
       "protocol": "socks",
-      "settings": {"auth": "noauth", "udp": true},
+      "settings": {"auth": "noauth", "udp": false},
       "sniffing": {
-        "enabled": true,
+        "enabled": false,
         "destOverride": ["http", "tls", "quic"],
         "routeOnly": false
       }
     },
     {
       "tag": "http-in",
-      "listen": "$LAN_IP",
+      "listen": "127.0.0.1",
       "port": 11809,
       "protocol": "http",
       "settings": {},
       "sniffing": {
-        "enabled": true,
+        "enabled": false,
         "destOverride": ["http", "tls"],
         "routeOnly": false
       }
@@ -2235,6 +2273,29 @@ $(render_vless_outbound),
     "rules": [
       {
         "type": "field",
+        "inboundTag": ["socks-in", "http-in"],
+        "network": "tcp,udp",
+        "ip": [
+          "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+          "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16",
+          "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4", "$LAN_IP/32",
+          "::/128", "::1/128", "::ffff:0:0/96", "fc00::/7", "fe80::/10", "ff00::/8"
+        ],
+        "outboundTag": "block"
+      },
+      {
+        "type": "field",
+        "inboundTag": ["socks-in", "http-in"],
+        "domain": ["domain:localhost", "domain:local", "domain:lan", "domain:home.arpa"],
+        "outboundTag": "block"
+      },
+      {
+        "type": "field",
+        "inboundTag": ["socks-in", "http-in"],
+        "outboundTag": "proxy"
+      },
+      {
+        "type": "field",
         "ip": [
           "0.0.0.0/8",
           "10.0.0.0/8",
@@ -2263,7 +2324,7 @@ $(render_vless_outbound),
       }$direct_domain_rule_json,
       {
         "type": "field",
-        "inboundTag": ["socks-in", "http-in", "transparent-in"],
+        "inboundTag": ["transparent-in"],
         "outboundTag": "proxy"
       }
     ]
@@ -3894,7 +3955,7 @@ run_domain_probe() {
   metrics="$(curl -4 -sS --connect-timeout 5 --max-time 12 \
     -o /dev/null \
     -w 'http_code=%{http_code}\ntime_total=%{time_total}\nlocal=%{local_ip}:%{local_port}\n' \
-    -x "socks5h://$LAN_IP:11808" "https://$domain/" 2>"$err")"
+    -x "socks5h://127.0.0.1:11808" "https://$domain/" 2>"$err")"
   rc=$?
   TEST_HTTP_CODE="$(printf '%s\n' "$metrics" | sed -n 's/^http_code=//p' | sed -n '1p')"
   TEST_TIME_TOTAL="$(printf '%s\n' "$metrics" | sed -n 's/^time_total=//p' | sed -n '1p')"
@@ -4136,6 +4197,16 @@ status_json() {
   selected="$(cat "$SELECTED_FILE" 2>/dev/null || true)"
 
   printf '{"ok":true,'
+  printf '"forwarding_guard":'
+  if nft list table inet premier_xray_restart >/dev/null 2>&1 ||
+    [ -e "$ROOT_PREFIX/etc/nftables.d/00-premier_xray_dependency.nft" ] ||
+    [ -e "$ROOT_PREFIX/etc/nftables.d/00-premier_xray_rollback.nft" ] ||
+    [ -e "$ROOT_PREFIX/etc/nftables.d/00-premier_xray_install.nft" ]; then
+    printf true
+  else
+    printf false
+  fi
+  printf ','
   printf '"selected":'
   json_string "$selected"
   printf ',"profiles":['
@@ -4358,9 +4429,16 @@ cmd_xray() {
   case "$mode" in
     on|enable|enabled)
       start_xray_services
+      clear_restart_guard || die_json "could not reconcile the restart guard"
+      if [ -r "${ROOT_PREFIX}/usr/libexec/premier-router/maintenance-guard.sh" ]; then
+        . "${ROOT_PREFIX}/usr/libexec/premier-router/maintenance-guard.sh"
+        vpn_guard_clear install || die_json "could not remove the guarded-install forwarding block"
+      fi
       ;;
     off|disable|disabled)
       stop_xray_services
+      clear_restart_guard && clear_verified_maintenance_guards ||
+        die_json "could not remove the maintenance forwarding guard after VPN Off"
       ;;
     *)
       die_json "xray mode must be on or off"
@@ -4408,7 +4486,7 @@ cmd_subscription_add() {
   url="$(trim_input "$url")"
   case "$url" in https://*) ;; *) die_json "subscription URL must use https://" ;; esac
   id="$(subscription_id_from_url "$url")"
-  name="$(subscription_name_from_url "$url")"
+  name="$(subscription_name_from_url "$url")" || die_json "invalid HTTPS subscription hostname"
   sync_subscription "$id" "$name" "$url"
   status_json
 }
@@ -4574,6 +4652,7 @@ cmd_auto_tick() {
   local best_id best_ms due threshold
 
   update_mutation_status || exit 0
+  reconcile_install_guard || exit 0
   [ "$UPDATE_MUTATIONS_ALLOWED" = true ] || exit 0
   if adoption_state_load; then
     require_adopted_ownership
@@ -4829,6 +4908,12 @@ trap 'overlay_process_cleanup; rm -rf "$RUNTIME_WORK"' EXIT
 trap 'exit 130' HUP INT TERM
 
 case "${1:-status}" in
+  init|add|select|delete|adoption-confirm|overlay-recover|apply-rules|device|xray|reconcile-forwarding|subscription-add|subscription-sync|subscription-delete|auto-config|auto-tick)
+    mutation_lock_acquire
+    ;;
+esac
+
+case "${1:-status}" in
   version)
     sed -n '1p' "$VERSION_FILE" 2>/dev/null || printf 'unknown\n'
     ;;
@@ -4894,6 +4979,9 @@ case "${1:-status}" in
     ;;
   check)
     cmd_check
+    ;;
+  reconcile-forwarding)
+    reconcile_install_guard
     ;;
   device-bypass-sync)
     [ "$#" -eq 1 ] || die_json "device-bypass-sync takes no arguments"

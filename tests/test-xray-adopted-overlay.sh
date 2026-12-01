@@ -72,7 +72,16 @@ PLANNED_PROFILE_CANDIDATE="$TMP_ROOT/planned-profile-candidate.json"
 cat > "$PLANNED_PROFILE_INPUT" <<'EOF'
 {"old_vps_ip":"203.0.113.10","new_vps_ip":"203.0.113.11","outbound":{"protocol":"vless","settings":{"vnext":[{"address":"203.0.113.11","port":8443,"users":[{"id":"00000000-0000-4000-8000-000000000009","encryption":"none","flow":"xtls-rprx-vision"}]}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"serverName":"rc12.example.invalid","fingerprint":"firefox","publicKey":"rc12-sanitized-public-key","shortId":"0123456789abcdef","spiderX":"/rc12"}}}}
 EOF
-"$UCODE" "$OVERLAY" patch-profile "$SOURCE" 3 4 "$DOMAINS" "$IPS" \
+if "$UCODE" "$OVERLAY" patch-profile "$SOURCE" 3 4 "$DOMAINS" "$IPS" \
+  "$PLANNED_PROFILE_CANDIDATE" "$PLANNED_PROFILE_INPUT" > "$TMP_ROOT/unowned-profile-patch.json"; then
+  printf '%s\n' 'Untagged owner rule unexpectedly accepted for endpoint change' >&2
+  exit 1
+fi
+jq -e '.ok == false and (.error | contains("owner-declared"))' "$TMP_ROOT/unowned-profile-patch.json" >/dev/null
+OWNED_SOURCE="$TMP_ROOT/owned-source.json"
+jq '.routing.rules += [{type:"field",ruleTag:"premier-router-endpoint",ip:["203.0.113.10/32"],outboundTag:"direct"}]' \
+  "$SOURCE" > "$OWNED_SOURCE"
+"$UCODE" "$OVERLAY" patch-profile "$OWNED_SOURCE" 3 4 "$DOMAINS" "$IPS" \
   "$PLANNED_PROFILE_CANDIDATE" "$PLANNED_PROFILE_INPUT" \
   > "$TMP_ROOT/planned-profile-patch.json"
 jq -e '.ok and .profile_updated and .non_managed_semantics_unchanged and
@@ -83,11 +92,12 @@ jq -e '
   .outbounds[0].settings.vnext[0].port == 8443 and
   .outbounds[0].streamSettings.network == "tcp" and
   .outbounds[0].streamSettings.security == "reality" and
-  .routing.rules[0].ip[3] == "203.0.113.11/32"
+  .routing.rules[0].ip[3] == "203.0.113.10/32" and
+  .routing.rules[-1].ip == ["203.0.113.11/32"]
 ' "$PLANNED_PROFILE_CANDIDATE" >/dev/null
 [ "$(sha256sum "$SOURCE" | awk '{print $1}')" = "$SOURCE_HASH" ]
 
-jq '.outbounds[0].streamSettings.sockopt = {mark: 23}' "$SOURCE" > "$TMP_ROOT/sockopt.json"
+jq '.outbounds[0].streamSettings.sockopt = {mark: 23}' "$OWNED_SOURCE" > "$TMP_ROOT/sockopt.json"
 jq '.outbound.streamSettings = {network:"xhttp",security:"tls",
     xhttpSettings:{path:"/transport",mode:"packet-up"},
     tlsSettings:{serverName:"router.example.invalid",alpn:["h2"]}} |
@@ -127,7 +137,8 @@ jq '.routing.rules = [
   },
   .routing.rules[1],
   .routing.rules[0],
-  .routing.rules[2]
+  .routing.rules[2],
+  {type:"field",ruleTag:"premier-router-endpoint",ip:["198.51.100.200/32"],outboundTag:"direct"}
 ]' "$VALERA_FIXTURE" > "$VALERA_FULL"
 jq -r '.routing.rules[2].domain[]' "$VALERA_FULL" > "$PROFILE_DOMAINS"
 jq -r '.routing.rules[1].ip[]' "$VALERA_FULL" > "$PROFILE_IPS"
@@ -145,9 +156,10 @@ jq -e '
   .outbounds[0].settings.vnext[0].users[0].id == "00000000-0000-4000-8000-000000000007" and
   (.outbounds[0].settings.vnext[0].users[0] | has("flow") | not) and
   .outbounds[0].streamSettings.realitySettings.serverName == "next.example.invalid" and
-  .routing.rules[0].ip[9] == "198.51.100.201/32" and
+  .routing.rules[0].ip[9] == "198.51.100.200/32" and
+  .routing.rules[4].ip == ["198.51.100.201/32"] and
   (.routing.rules[1].ip | length) == 14 and (.routing.rules[2].domain | length) == 166 and
-  .routing.domainStrategy == "AsIs" and (.inbounds | length) == 2 and (.routing.rules | length) == 4
+  .routing.domainStrategy == "AsIs" and (.inbounds | length) == 2 and (.routing.rules | length) == 5
 ' "$PROFILE_CANDIDATE" >/dev/null
 jq -S '
   .outbounds[0].settings.vnext[0].address = "managed" |
@@ -156,7 +168,7 @@ jq -S '
   .outbounds[0].streamSettings.network = "managed" |
   .outbounds[0].streamSettings.security = "managed" |
   .outbounds[0].streamSettings.realitySettings = {} |
-  .routing.rules[0].ip = ["managed"] |
+  .routing.rules[4].ip = ["managed"] |
   .routing.rules[1].ip = ["managed"] |
   .routing.rules[2].domain = ["managed"]
 ' "$VALERA_FULL" > "$TMP_ROOT/profile-source-unmanaged.json"
@@ -167,7 +179,7 @@ jq -S '
   .outbounds[0].streamSettings.network = "managed" |
   .outbounds[0].streamSettings.security = "managed" |
   .outbounds[0].streamSettings.realitySettings = {} |
-  .routing.rules[0].ip = ["managed"] |
+  .routing.rules[4].ip = ["managed"] |
   .routing.rules[1].ip = ["managed"] |
   .routing.rules[2].domain = ["managed"]
 ' "$PROFILE_CANDIDATE" > "$TMP_ROOT/profile-candidate-unmanaged.json"
@@ -471,7 +483,8 @@ VPN_UI_TEST_ADOPT_HOLD_AFTER_LOCK=2 \
     > "$TMP_ROOT/concurrent-first.json" &
 concurrent_pid=$!
 tries=0
-while [ ! -f "$FAKE_ROOT/etc/premier-router/xray-transactions/lock/owner" ]; do
+guard="$FAKE_ROOT/etc/premier-router/xray-transactions/lock.guard"
+while [ ! -f "$guard" ] || (exec 8>>"$guard"; flock -n 8); do
   tries=$((tries + 1))
   [ "$tries" -lt 50 ] || { printf 'overlay lock did not appear\n' >&2; exit 1; }
   sleep 0.1
@@ -541,7 +554,7 @@ if VPN_UI_TEST_ADOPT_CRASH_AFTER=rules \
 else
   [ "$?" -eq 99 ]
 fi
-[ -d "$FAKE_ROOT/etc/premier-router/xray-transactions/lock" ]
+[ -f "$FAKE_ROOT/etc/premier-router/xray-transactions/lock.guard" ]
 [ "$(sha256sum "$CONFIG" | awk '{print $1}')" = "$ROLLBACK_CONFIG_HASH" ]
 backend cmd_overlay_recover > "$TMP_ROOT/recover-rules.json"
 jq -e '.ok and .recovered' "$TMP_ROOT/recover-rules.json" >/dev/null

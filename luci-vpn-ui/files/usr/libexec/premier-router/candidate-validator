@@ -29,13 +29,15 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-TMP="${TMPDIR:-/tmp}/premier-router-validator.$$"
+umask 077
+WORK="$(mktemp -d /tmp/premier-router-validator.XXXXXX)" || exit 1
+trap 'rm -rf "$WORK"' EXIT
+trap 'exit 1' HUP INT TERM
+TMP="$WORK/validation"
 FATAL="$TMP.fatal"
 WARN="$TMP.warn"
-mkdir -p "$(dirname "$FATAL")"
 : > "$FATAL"
 : > "$WARN"
-trap 'rm -f "$FATAL" "$WARN" "$TMP".*' EXIT INT TERM
 
 fatal() { printf '%s\n' "$*" >> "$FATAL"; }
 warn() { printf '%s\n' "$*" >> "$WARN"; }

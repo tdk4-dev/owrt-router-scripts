@@ -208,6 +208,17 @@ if [ -z "$root_prefix" ]; then
 fi
 EOF
   fi
+  if [ "$APP_VERSION" = 0.7.12 ]; then
+    cat "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/maintenance-guard.sh" >> "$control_dir/preinst"
+    cat >> "$control_dir/preinst" <<'EOF'
+if [ -z "$root_prefix" ] && nft list table inet xray_transparent >/dev/null 2>&1; then
+  vpn_guard_arm install || {
+    printf '%s\n' 'Could not guard IPv4 forwarding before Router UI maintenance.' >&2
+    exit 1
+  }
+fi
+EOF
+  fi
   cat >> "$control_dir/preinst" <<'EOF'
 
 snapshot_transparent_init_prestate() {
@@ -319,14 +330,15 @@ transparent_init_check "$root_prefix/etc/init.d/xray-transparent" || {
 }
 snapshot_transparent_init_prestate
 
-marker_dir="$root_prefix/tmp"
-marker="$marker_dir/premier-router-core-conffile-prestate"
+marker_dir="$root_prefix/etc/premier-router"
+marker="$marker_dir/core-conffile-prestate"
+umask 077
+mkdir -p "$marker_dir"
 [ -d "$marker_dir" ] && [ ! -L "$marker_dir" ] || exit 1
 if [ -e "$marker" ] || [ -L "$marker" ]; then
   [ -f "$marker" ] && [ ! -L "$marker" ] || exit 1
 fi
-tmp="$marker.new.$$"
-[ ! -e "$tmp" ] && [ ! -L "$tmp" ] || exit 1
+tmp="$(mktemp "$marker_dir/.core-conffile-prestate.XXXXXX")"
 cleanup_marker_tmp() {
   [ -z "${tmp:-}" ] || rm -f "$tmp"
 }
@@ -356,6 +368,38 @@ UPDATE_DEFAULT_SHA256='$update_default_sha256'
 TRANSPARENT_DEFAULT_SHA256='$(sha256sum "$ROOT_DIR/luci-vpn-ui/files/etc/init.d/xray-transparent" | awk '{print $1}')'
 EOF
   cat "$ROOT_DIR/scripts/transparent-init-migration.sh" >> "$control_dir/postinst"
+  if [ "$APP_VERSION" = 0.7.12 ]; then
+    cat >> "$control_dir/postinst" <<'EOF'
+attach_guarded_rollback_entrypoint() {
+  local active directory transaction rollback tmp
+  active=/root/premier-router-updates/active-transaction
+  [ -e "$active" ] || return 0
+  [ -f "$active" ] && [ ! -L "$active" ] || return 1
+  transaction="$(sed -n '1p' "$active")"
+  printf '%s\n' "$transaction" | grep -Eq '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$' || return 1
+  directory="/root/premier-router-updates/$transaction"
+  rollback="$directory/rollback"
+  [ -f "$directory/state.json" ] && [ ! -L "$directory/state.json" ] || return 1
+  grep -Fqx '  "state":"applying",' "$directory/state.json" || return 0
+  [ -d "$rollback" ] && [ ! -L "$rollback" ] &&
+    [ -f "$directory/rollback.sh" ] && [ ! -L "$directory/rollback.sh" ] || return 1
+  cp /usr/sbin/vpn-ui-update "$rollback/hardened-supervisor" &&
+    cp /usr/libexec/premier-router/update-lib.sh "$rollback/hardened-update-lib.sh" &&
+    cp /usr/libexec/premier-router/maintenance-guard.sh "$rollback/maintenance-guard.sh" &&
+    chmod 700 "$rollback/hardened-supervisor" "$rollback/hardened-update-lib.sh" "$rollback/maintenance-guard.sh" || return 1
+  tmp="$(mktemp "$directory/.rollback.XXXXXX")" || return 1
+  {
+    printf '%s\n' '#!/bin/sh' 'set -eu'
+    printf 'export VPN_UI_UPDATE_LIB=%s/hardened-update-lib.sh\n' "$rollback"
+    printf 'export VPN_UI_MAINTENANCE_GUARD_LIB=%s/maintenance-guard.sh\n' "$rollback"
+    printf 'exec %s/hardened-supervisor rollback %s\n' "$rollback" "$transaction"
+  } > "$tmp" && chmod 700 "$tmp" && mv "$tmp" "$directory/rollback.sh" || {
+    rm -f "$tmp"
+    return 1
+  }
+}
+EOF
+  fi
   cat >> "$control_dir/postinst" <<'EOF'
 [ -n "${IPKG_INSTROOT:-}" ] && exit 0
 
@@ -365,7 +409,7 @@ if [ "${PREMIER_ROUTER_HOST_TEST:-0}" = 1 ]; then
 fi
 case "$root_prefix" in ""|/*) ;; *) exit 1 ;; esac
 
-marker="$root_prefix/tmp/premier-router-core-conffile-prestate"
+marker="$root_prefix/etc/premier-router/core-conffile-prestate"
 cleanup_conffile_marker() {
   if [ -f "$marker" ] && [ ! -L "$marker" ]; then
     rm -f "$marker"
@@ -405,11 +449,17 @@ transparent_init_migrate "$root_prefix/etc/init.d/xray-transparent" "$TRANSPAREN
 cleanup_conffile_marker
 trap - EXIT HUP INT TERM
 
+if [ -z "$root_prefix" ] && command -v attach_guarded_rollback_entrypoint >/dev/null; then
+  attach_guarded_rollback_entrypoint || exit 1
+fi
+
 VPN_UI_ROOT_PREFIX="$root_prefix" \
-  "$root_prefix/usr/sbin/vpn-ui" metadata-init >/tmp/premier-router-metadata-init.log 2>&1 || true
+  "$root_prefix/usr/sbin/vpn-ui" metadata-init >/dev/null 2>&1 ||
+  logger -t premier-router 'Package metadata initialization failed' || true
 VPN_UI_ROOT_PREFIX="$root_prefix" \
   "$root_prefix/usr/sbin/vpn-ui" metadata-installed package-first-local-ipk \
-    >/tmp/premier-router-installed-metadata.log 2>&1 || true
+    >/dev/null 2>&1 ||
+  logger -t premier-router 'Installed package metadata update failed' || true
 
 if [ "${PREMIER_ROUTER_PRESERVE_CRON:-0}" = 1 ]; then
   "$root_prefix/etc/init.d/premier-router-update-recovery" enable
@@ -435,7 +485,7 @@ cleanup_cron_tmp() {
 trap cleanup_cron_tmp EXIT
 trap 'exit 1' HUP INT TERM
 awk 'index($0, "/usr/sbin/vpn-ui auto-tick") == 0 { print }' "$cron" > "$tmp"
-printf '%s\n' '*/1 * * * * /usr/sbin/vpn-ui auto-tick >/tmp/vpn-ui-auto.log 2>&1' >> "$tmp"
+printf '%s\n' '*/1 * * * * /usr/sbin/vpn-ui auto-tick >/dev/null 2>&1 || logger -t premier-router "Scheduled VPN operation failed"' >> "$tmp"
 chmod 600 "$tmp"
 mv "$tmp" "$cron"
 tmp=""
@@ -680,6 +730,8 @@ copy_file "$ROOT_DIR/luci-vpn-ui/files/etc/init.d/xray-transparent" \
   "$CORE_ROOT/etc/init.d/xray-transparent" 755
 copy_file "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/transparent-routing.sh" \
   "$CORE_ROOT/usr/libexec/premier-router/transparent-routing.sh" 755
+copy_file "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/maintenance-guard.sh" \
+  "$CORE_ROOT/usr/libexec/premier-router/maintenance-guard.sh" 755
 copy_file "$ROOT_DIR/luci-vpn-ui/files/etc/hotplug.d/dhcp/90-vpn-ui-device-bypass" \
   "$CORE_ROOT/etc/hotplug.d/dhcp/90-vpn-ui-device-bypass" 755
 copy_file "$ROOT_DIR/luci-vpn-ui/files/usr/share/vpn-ui/version" "$CORE_ROOT/usr/share/vpn-ui/version" 644

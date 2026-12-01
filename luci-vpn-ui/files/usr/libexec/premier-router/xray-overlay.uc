@@ -197,26 +197,21 @@ function patch_profile(candidate, details, profile) {
 	let wanted_stream = wanted.streamSettings;
 	let endpoint_match = profile.old_vps_ip + '/32';
 	let replacement = profile.new_vps_ip + '/32';
-	let endpoint_count = 0;
 	let endpoint_rule = -1;
-	let endpoint_item = -1;
 
 	for (let i = 0; i < length(candidate.routing.rules); i++) {
 		let rule = candidate.routing.rules[i];
-		if (i == details.ip_rule_index || type(rule) != 'object' ||
-		    rule.outboundTag != 'direct' || type(rule.ip) != 'array')
+		if (rule?.ruleTag != 'premier-router-endpoint')
 			continue;
-		for (let j = 0; j < length(rule.ip); j++) {
-			if (rule.ip[j] == endpoint_match) {
-				endpoint_count++;
-				endpoint_rule = i;
-				endpoint_item = j;
-			}
-		}
+		if (endpoint_rule >= 0 || rule.type != 'field' || rule.outboundTag != 'direct' ||
+		    type(rule.ip) != 'array' || length(rule.ip) != 1 || rule.ip[0] != endpoint_match ||
+		    length(keys(rule)) != 4)
+			fail('invalid or ambiguous owner-declared Premier endpoint bypass');
+		endpoint_rule = i;
 	}
 
-	if (endpoint_count != 1)
-		fail(sprintf('expected exactly one isolated current endpoint bypass, found %d', endpoint_count));
+	if (endpoint_match != replacement && endpoint_rule < 0)
+		fail('adopted endpoint change requires an owner-declared premier-router-endpoint bypass');
 
 	server.address = wanted_server.address;
 	server.port = wanted_server.port;
@@ -251,12 +246,12 @@ function patch_profile(candidate, details, profile) {
 		else
 			delete stream[key];
 	}
-	candidate.routing.rules[endpoint_rule].ip[endpoint_item] = replacement;
+	if (endpoint_rule >= 0)
+		candidate.routing.rules[endpoint_rule].ip[0] = replacement;
 
 	return {
 		outbound_index: outbound_index,
-		endpoint_rule_index: endpoint_rule,
-		endpoint_item_index: endpoint_item
+		endpoint_rule_index: endpoint_rule
 	};
 }
 
@@ -383,7 +378,8 @@ if (command == 'patch' || command == 'patch-profile') {
 		excluded[sprintf('$.outbounds[%d].settings.vnext[0].users[0]', profile_details.outbound_index)] = true;
 		for (let key in stream_fields)
 			excluded[sprintf('$.outbounds[%d].streamSettings.%s', profile_details.outbound_index, key)] = true;
-		excluded[sprintf('$.routing.rules[%d].ip', profile_details.endpoint_rule_index)] = true;
+		if (profile_details.endpoint_rule_index >= 0)
+			excluded[sprintf('$.routing.rules[%d].ip[0]', profile_details.endpoint_rule_index)] = true;
 	}
 	if (!deep_equal_except(source, candidate, '$', excluded))
 		fail('non-managed Xray JSON semantics changed');

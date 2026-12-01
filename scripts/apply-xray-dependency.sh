@@ -3,6 +3,11 @@
 set -eu
 umask 077
 
+# MAINTENANCE_GUARD_LIBRARY
+if ! command -v vpn_guard_arm >/dev/null 2>&1; then
+  . "$(dirname "$0")/../luci-vpn-ui/files/usr/libexec/premier-router/maintenance-guard.sh"
+fi
+
 fail() { printf 'Xray dependency: %s\n' "$*" >&2; exit 1; }
 sha() { sha256sum "$1" | awk '{print $1}'; }
 get() { jsonfilter -i "$manifest" -e "$1"; }
@@ -12,13 +17,26 @@ safe_file() { [ -f "$1" ] && [ ! -L "$1" ]; }
 action="${1:-}"
 [ "$#" -eq 4 ] || fail "usage: $0 upgrade|rollback X_RAY_ASSETS UI_MANIFEST TRUSTED_PUBLIC_KEY"
 case "$action" in upgrade|rollback) ;; *) fail "invalid action" ;; esac
-directory="$2"
-candidate="$3"
-key="$4"
+inputs="$2"
+candidate_input="$3"
+key_input="$4"
+directory="$(mktemp -d /tmp/premier-xray-dependency.XXXXXX)" || fail "could not allocate private staging"
+trap 'rm -rf "$directory"' EXIT
+trap 'exit 1' HUP INT TERM
 manifest="$directory/xray-dependency.json"
-for file in "$manifest" "$manifest.sig" "$candidate" "$candidate.sig" "$key"; do
-  safe_file "$file" || fail "missing regular manifest, signature or public key"
-done
+candidate="$directory/router-release-manifest.json"
+key="$directory/trusted.pub"
+
+copy_input() {
+  local input="$1" output="$2" limit="$3"
+  safe_file "$input" && head -c "$((limit + 1))" "$input" > "$output" &&
+    [ "$(wc -c < "$output" | tr -d ' ')" -le "$limit" ]
+}
+copy_input "$inputs/xray-dependency.json" "$manifest" 65536 &&
+  copy_input "$inputs/xray-dependency.json.sig" "$manifest.sig" 4096 &&
+  copy_input "$candidate_input" "$candidate" 65536 &&
+  copy_input "$candidate_input.sig" "$candidate.sig" 4096 &&
+  copy_input "$key_input" "$key" 4096 || fail "invalid manifest, signature or public key"
 usign -q -V -m "$candidate" -x "$candidate.sig" -p "$key" &&
   usign -q -V -m "$manifest" -x "$manifest.sig" -p "$key" || fail "signature verification failed"
 app_version="$(jsonfilter -i "$candidate" -e '@.app_version')"
@@ -46,14 +64,23 @@ new_version="$(get '@.xray_version')"
 old_version="$(get '@.rollback_version')"
 [ "$new_version:$old_version" = '26.11.9-r1:25.1.30-r1' ] || fail "unsupported Xray identity"
 
-# Verify both package bytes before any mutation so the fallback is available.
+# Bound and verify both private copies before consuming either package.
+upgrade_bytes="$(get "$base.upgrade.size")"
+rollback_bytes="$(get "$base.rollback.size")"
+for size in "$upgrade_bytes" "$rollback_bytes"; do
+  printf '%s\n' "$size" | grep -Eq '^[1-9][0-9]{0,7}$' || fail "invalid signed package size"
+done
+staging_kib="$(df -Pk "$directory" | awk 'END {print $4}')"
+[ "$staging_kib" -ge "$(((upgrade_bytes + rollback_bytes + 1023) / 1024 + 1024))" ] ||
+  fail "not enough temporary space for both verified packages"
 for role in upgrade rollback; do
-  case "$role" in upgrade) version="$new_version" ;; rollback) version="$old_version" ;; esac
+  case "$role" in upgrade) version="$new_version"; size="$upgrade_bytes" ;; rollback) version="$old_version"; size="$rollback_bytes" ;; esac
   filename="$(get "$base.$role.filename")"
   file="$directory/$filename"
-  [ "$filename" = "xray-core_${version}_$arch.ipk" ] && safe_file "$file" &&
+  [ "$filename" = "xray-core_${version}_$arch.ipk" ] &&
+    copy_input "$inputs/$filename" "$file" "$size" &&
     [ "$(get "$base.$role.sha256")" = "$(sha "$file")" ] &&
-    [ "$(get "$base.$role.size")" = "$(wc -c < "$file" | tr -d ' ')" ] ||
+    [ "$size" = "$(wc -c < "$file" | tr -d ' ')" ] ||
     fail "IPK identity or integrity failure for $role"
 done
 
@@ -103,8 +130,7 @@ config=/etc/config/xray
 pending="$config-opkg"
 safe_file "$config" || fail "Xray conffile is missing or unsafe"
 config_before="$(sha "$config")"
-guard=premier_xray_dependency
-guard_state=/var/run/premier-xray-dependency.state
+guard_state=/etc/premier-router/xray-dependency-state
 pair_hash="$(sha "$manifest")"
 guarded=false
 if [ -e "$guard_state" ] || [ -L "$guard_state" ]; then
@@ -116,7 +142,7 @@ if [ -e "$guard_state" ] || [ -L "$guard_state" ]; then
   case "$was_xray:$was_tproxy" in 0:0|1:0|0:1|1:1) ;; *) fail "invalid forwarding guard state" ;; esac
   guarded=true
 else
-  ! nft list table inet "$guard" >/dev/null 2>&1 || fail "forwarding guard has no recorded pre-state"
+  ! vpn_guard_active dependency || fail "forwarding guard has no recorded pre-state"
   was_xray=0
   was_tproxy=0
   xray_running && was_xray=1
@@ -169,17 +195,11 @@ fi
 
 if [ "$was_tproxy" = 1 ] || [ "$guarded" = true ]; then
   if [ "$guarded" = false ]; then
-    printf '%s %s %s %s\n' "$pair_hash" "$config_before" "$was_xray" "$was_tproxy" > "$guard_state" ||
-      fail "could not save forwarding guard state"
+    state_temp="$(mktemp "${guard_state}.XXXXXX")" || fail "could not stage forwarding guard state"
+    printf '%s %s %s %s\n' "$pair_hash" "$config_before" "$was_xray" "$was_tproxy" > "$state_temp" &&
+      mv "$state_temp" "$guard_state" || fail "could not save forwarding guard state"
   fi
-  {
-    if nft list table inet "$guard" >/dev/null 2>&1; then
-      printf 'delete table inet %s\n' "$guard"
-    fi
-    printf 'add table inet %s\n' "$guard"
-    printf 'add chain inet %s block_forward { type filter hook forward priority -300; policy accept; }\n' "$guard"
-    printf 'add rule inet %s block_forward meta nfproto ipv4 iifname { "br-lan", "tailscale0" } counter drop\n' "$guard"
-  } | nft -f - || fail "could not arm forwarding guard"
+  vpn_guard_arm dependency || fail "could not persist and arm the forwarding guard"
   guarded=true
 fi
 
@@ -203,7 +223,7 @@ restore_services() {
 
 release_guard() {
   if [ "$guarded" = true ]; then
-    nft delete table inet "$guard" && rm "$guard_state" || return 1
+    vpn_guard_clear dependency && rm "$guard_state" || return 1
   fi
 }
 

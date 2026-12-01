@@ -243,6 +243,8 @@ run_test adopted-source-contracts node tests/test-xray-adopted-source-contracts.
 run_test xray-service-toggle sh tests/test-xray-service-toggle.sh || finish 1
 run_test xray-native-apply sh tests/test-xray-native-apply.sh || finish 1
 run_test vless-transports sh tests/test-vless-transports.sh || finish 1
+run_test subscription-security sh tests/test-subscription-security.sh || finish 1
+run_test vpn-maintenance-security sh tests/test-vpn-maintenance-security.sh || finish 1
 run_test transparent-init-migration sh tests/test-transparent-init-migration.sh || finish 1
 run_test xray-transparent-init sh tests/test-xray-transparent-init.sh || finish 1
 run_test xray-mutation-callpaths sh tests/test-xray-mutation-callpaths.sh || finish 1
@@ -266,6 +268,7 @@ run_test stable-luci-assets sh tests/test-luci-stable-assets.sh || finish 1
 run_test rescue-dependency-feeds python3 tests/test-rescue-dependency-feeds.py || finish 1
 run_test rescue-support-matrix sh tests/test-rescue-support-matrix.sh || finish 1
 run_test workflow-dependencies node tests/test-phase1-workflow-dependencies.mjs || finish 1
+run_test production-signing-gate sh tests/test-signing-gate.sh || finish 1
 run_test package-candidate-contracts python3 tests/test-package-candidate-contracts.py || finish 1
 run_test transition-authorization python3 tests/test-router-ui-transition-authorization.py || finish 1
 run_test collateral-contracts python3 tests/test-router-ui-collateral.py || finish 1
