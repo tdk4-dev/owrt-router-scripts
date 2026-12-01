@@ -26,11 +26,57 @@ vpn_guard_active() {
     nft list chain inet fw4 "$VPN_GUARD_TABLE" >/dev/null 2>&1
 }
 
+# OpenWrt's firewall shutdown may call fw4 flush, which deletes every nft
+# table, including an independently armed maintenance table. Block forwarding
+# at the routed interfaces before K05xray-transparent and the later teardown.
+vpn_guard_shutdown_script() {
+  cat <<'EOF'
+#!/bin/sh
+case "${1:-}" in shutdown|stop) ;; *) exit 0 ;; esac
+for kind in dependency rollback install; do
+  [ ! -f "/etc/nftables.d/00-premier_xray_$kind.nft" ] || break
+done
+[ -f "/etc/nftables.d/00-premier_xray_$kind.nft" ] || exit 0
+for iface in br-lan tailscale0; do
+  forwarding="/proc/sys/net/ipv4/conf/$iface/forwarding"
+  [ ! -w "$forwarding" ] || printf '0\n' > "$forwarding" || exit 1
+done
+EOF
+}
+
+vpn_guard_shutdown_install() (
+  local directory="${ROOT_PREFIX:-}/etc/rc.d" hook work
+  [ -d "$directory" ] && [ ! -L "$directory" ] || exit 1
+  hook="$directory/K04premier-router-guarded-shutdown"
+  umask 077
+  work="$(mktemp "$directory/.premier-guarded-shutdown.XXXXXX")" || exit 1
+  trap 'rm -f "$work"' EXIT
+  trap 'exit 1' HUP INT TERM
+  vpn_guard_shutdown_script > "$work" || exit 1
+  if [ -e "$hook" ] || [ -L "$hook" ]; then
+    [ -f "$hook" ] && [ ! -L "$hook" ] && [ -x "$hook" ] && cmp -s "$work" "$hook" || exit 1
+  else
+    chmod 700 "$work" && mv "$work" "$hook" || exit 1
+  fi
+)
+
+vpn_guard_shutdown_cleanup() (
+  local hook="${ROOT_PREFIX:-}/etc/rc.d/K04premier-router-guarded-shutdown" kind
+  for kind in dependency rollback install; do
+    vpn_guard_active "$kind" && exit 0
+  done
+  if [ -e "$hook" ] || [ -L "$hook" ]; then
+    [ -f "$hook" ] && [ ! -L "$hook" ] &&
+      [ "$(vpn_guard_shutdown_script)" = "$(cat "$hook")" ] && rm "$hook" || exit 1
+  fi
+)
+
 vpn_guard_arm() (
   umask 077
   vpn_guard_names "$1" || exit 1
   includes="$(dirname "$VPN_GUARD_FILE")"
   [ ! -L "$includes" ] && mkdir -p "$includes" || exit 1
+  vpn_guard_shutdown_install || exit 1
   candidate="$(mktemp "$includes/.premier-guard.XXXXXX")" || exit 1
   trap 'rm -f "$candidate"' EXIT
   trap 'exit 1' HUP INT TERM
@@ -73,5 +119,5 @@ vpn_guard_clear() {
   if nft list table inet "$VPN_GUARD_TABLE" >/dev/null 2>&1; then
     nft delete table inet "$VPN_GUARD_TABLE" || return 1
   fi
-  ! vpn_guard_active "$1"
+  ! vpn_guard_active "$1" && vpn_guard_shutdown_cleanup
 }

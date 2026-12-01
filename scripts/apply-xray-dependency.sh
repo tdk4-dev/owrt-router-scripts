@@ -128,6 +128,11 @@ case "$action" in
 esac
 app="$(cat /usr/share/vpn-ui/version)"
 [ "$app" = 0.7.11 ] || fail "establish the published Router UI 0.7.11 baseline before this dependency operation"
+# Guard the handoff itself: an already-admitted 0.7.11 mutation can drain
+# before the dependency's service snapshot but can restart TProxy while it does.
+if vpn_guard_active dependency || nft list table inet xray_transparent >/dev/null 2>&1; then
+  vpn_guard_arm dependency || fail "could not protect forwarding during the published VPN handoff"
+fi
 legacy_gate_install /usr/sbin/vpn-ui "$update_root" /proc ||
   fail "the published 0.7.11 VPN helper could not be serialized; let in-flight VPN operations finish and retry"
 wanted_sha="$(get "$base.$action.binary_sha256")"
@@ -153,7 +158,8 @@ if [ -e "$guard_state" ] || [ -L "$guard_state" ]; then
   case "$was_xray:$was_tproxy" in 0:0|1:0|0:1|1:1) ;; *) fail "invalid forwarding guard state" ;; esac
   guarded=true
 else
-  ! vpn_guard_active dependency || fail "forwarding guard has no recorded pre-state"
+  # A persisted guard without an operation record is a preparation interrupted
+  # before package mutation. The exact pre-mutation ELF check still applies.
   was_xray=0
   was_tproxy=0
   xray_running && was_xray=1
@@ -163,6 +169,11 @@ fi
 if [ "$installed" = "$wanted" ] && [ "$current_hash" = "$wanted_sha" ]; then
   replace=false
   if [ "$guarded" = false ]; then
+    if [ "$was_tproxy" = 1 ]; then
+      transparent_running || fail "could not verify transparent forwarding after the legacy handoff"
+    fi
+    vpn_guard_clear dependency || fail "could not remove the guarded legacy handoff"
+    sync
     if [ "$action" = upgrade ]; then
       legacy_gate_record "$update_root" "$(sha "$candidate")" || fail "could not record the prepared migration"
     else

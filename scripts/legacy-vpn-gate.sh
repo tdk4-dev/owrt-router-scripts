@@ -30,7 +30,9 @@ case "\${1:-status}" in
       exit 1
     fi
     dependency='${1%/root/premier-router-updates}/etc/premier-router/xray-dependency-state'
-    if [ -e "\$dependency" ] || [ -L "\$dependency" ]; then
+    forward_guard='${1%/root/premier-router-updates}/etc/nftables.d/00-premier_xray_dependency.nft'
+    if [ -e "\$dependency" ] || [ -L "\$dependency" ] ||
+      [ -e "\$forward_guard" ] || [ -L "\$forward_guard" ]; then
       printf '%s\\n' '{"ok":false,"error":"An interrupted Xray dependency operation requires recovery"}'
       exit 1
     fi
@@ -115,7 +117,9 @@ legacy_gate_record() (
 legacy_gate_prepared() {
   local entry="$1" base="$2" transaction journal expected receipt="$2/legacy-vpn-ui-prepared"
   local dependency="${base%/root/premier-router-updates}/etc/premier-router/xray-dependency-state"
+  local forward_guard="${base%/root/premier-router-updates}/etc/nftables.d/00-premier_xray_dependency.nft"
   [ ! -e "$dependency" ] && [ ! -L "$dependency" ] &&
+    [ ! -e "$forward_guard" ] && [ ! -L "$forward_guard" ] &&
     legacy_gate_ready "$entry" "$base" && [ -f "$receipt" ] && [ ! -L "$receipt" ] &&
     [ -f "$base/active-transaction" ] && [ ! -L "$base/active-transaction" ] || return 1
   transaction="$(sed -n '1p' "$base/active-transaction")"

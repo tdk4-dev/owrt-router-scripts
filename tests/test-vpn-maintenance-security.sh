@@ -109,3 +109,11 @@ grep -Fxq 'transaction=20261201T120000Z-0000000000000001' "$work/resume"
 grep -Fq 'exec /bin/sh "$resume"' "$work/resume"
 grep -Fq 'rollback_pending|rolling_back|rolled_back' "$work/resume"
 printf '%s\n' 'Rollback boot continuation pins the active transaction and dispatches the retained supervisor'
+
+. "$root/luci-vpn-ui/files/usr/libexec/premier-router/maintenance-guard.sh"
+vpn_guard_shutdown_script > "$work/guard-shutdown"
+sh -n "$work/guard-shutdown"
+sh "$work/guard-shutdown" boot
+grep -Fq 'for iface in br-lan tailscale0' "$work/guard-shutdown"
+grep -Fq '/proc/sys/net/ipv4/conf/$iface/forwarding' "$work/guard-shutdown"
+printf '%s\n' 'Guarded shutdown is limited to maintained ingress interfaces and never acts on boot'
