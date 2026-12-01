@@ -121,6 +121,8 @@ rm -f "$TMP_ROOT/state/complete"
   flock -n 9
   REQUEST_METHOD=POST HTTPS=on QUERY_STRING='action=apply' CONTENT_LENGTH=0 \
     sh "$TMP_ROOT/firstboot-setup" > "$TMP_ROOT/concurrent-response"
+  # Keep the separate lock holder alive even under shells that optimize the final command.
+  [ -s "$TMP_ROOT/concurrent-response" ]
 )
 grep -Fq '"ok":false' "$TMP_ROOT/concurrent-response"
 grep -Fq 'Another factory setup operation is in progress' "$TMP_ROOT/concurrent-response"
