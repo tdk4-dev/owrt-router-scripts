@@ -34,3 +34,18 @@ The production image integration:
 - Write AdGuardHome config using selected hostlist entries.
 - Run `tailscale up` only when the user enables Tailscale and supplies a key.
 - Mark setup complete and redirect future visits to LuCI.
+
+## Physical claim on Factory images
+
+The Factory image leaves web and SSH administration disabled until the
+verified owner uses its physical console. Run `premier-factory-claim` on
+that console and set an initial root password when prompted. The command
+starts web administration and prints the device HTTPS certificate SHA-256
+and a ten-minute claim. Verify the certificate fingerprint on the local
+HTTPS connection before entering the claim. The claim is consumed before
+privileged setup. Any retry after an optional service failure requires
+another claim from the console.
+
+Factory artifacts require this workflow to be qualified on their exact
+image and hardware before distribution. The separately signed package-only
+update uses the existing authenticated LuCI and cannot open commissioning.
