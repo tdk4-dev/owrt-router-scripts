@@ -104,25 +104,26 @@ mkdir -p "$TMP_ROOT/state"
 touch "$TMP_ROOT/state/complete"
 sed -i.bak \
   -e "s|STATE_DIR=\"/etc/firstboot-wizard\"|STATE_DIR=\"$TMP_ROOT/state\"|" \
-  -e "s|PAYLOAD=\"/tmp/firstboot-setup\\.\\$\\$\\.json\"|PAYLOAD=\"$TMP_ROOT/payload.json\"|" \
-  -e "s|FILTERS_FILE=\"/tmp/firstboot-adguard-filters\\.\\$\\$\"|FILTERS_FILE=\"$TMP_ROOT/filters\"|" \
   -e 's|^  configure_account |  : > "$STATE_DIR/MUTATION_REACHED"; configure_account |' \
   "$TMP_ROOT/firstboot-setup"
 rm -f "$TMP_ROOT/firstboot-setup.bak"
 
-QUERY_STRING='action=apply' CONTENT_LENGTH=0 sh "$TMP_ROOT/firstboot-setup" \
+REQUEST_METHOD=POST HTTPS=on QUERY_STRING='action=apply' CONTENT_LENGTH=0 sh "$TMP_ROOT/firstboot-setup" \
   > "$TMP_ROOT/completed-response"
 grep -Fq '"ok":false' "$TMP_ROOT/completed-response"
 grep -Fq 'Initial setup is already complete' "$TMP_ROOT/completed-response"
 [ ! -e "$TMP_ROOT/state/MUTATION_REACHED" ]
-[ ! -e "$TMP_ROOT/state/apply.lock" ]
+[ -f "$TMP_ROOT/state/claim.guard" ]
 
 rm -f "$TMP_ROOT/state/complete"
-mkdir "$TMP_ROOT/state/apply.lock"
-QUERY_STRING='action=apply' CONTENT_LENGTH=0 sh "$TMP_ROOT/firstboot-setup" \
-  > "$TMP_ROOT/concurrent-response"
+(
+  exec 9>>"$TMP_ROOT/state/claim.guard"
+  flock -n 9
+  REQUEST_METHOD=POST HTTPS=on QUERY_STRING='action=apply' CONTENT_LENGTH=0 \
+    sh "$TMP_ROOT/firstboot-setup" > "$TMP_ROOT/concurrent-response"
+)
 grep -Fq '"ok":false' "$TMP_ROOT/concurrent-response"
-grep -Fq 'another setup request is in progress' "$TMP_ROOT/concurrent-response"
+grep -Fq 'Another factory setup operation is in progress' "$TMP_ROOT/concurrent-response"
 [ ! -e "$TMP_ROOT/state/MUTATION_REACHED" ]
 
 # Ordinary invalid identifiers and invalid failover state must leave the store alone.
