@@ -19,14 +19,21 @@ configure_adguard false root secret-password ''
 
 STATE_DIR="$TMP_ROOT/state"
 COMPLETE_FILE="$STATE_DIR/complete"
-APPLY_LOCK="$STATE_DIR/apply.lock"
-PAYLOAD="$TMP_ROOT/payload.json"
-FILTERS_FILE="$TMP_ROOT/filters"
-CONTENT_LENGTH=0
+APPLY_LOCK="$STATE_DIR/claim.guard"
+CLAIM="$STATE_DIR/console-claim"
+mkdir -p "$STATE_DIR"
+console_proof="$(printf '%064d' 1)"
+printf '%s %s\n' "$(printf '%s' "$console_proof" | sha256sum | awk '{print $1}')" \
+  "$(( $(date +%s) + 60 ))" > "$CLAIM"
+REQUEST_METHOD=POST
+HTTPS=on
+printf '%s' '{}' > "$TMP_ROOT/request.json"
+CONTENT_LENGTH=2
 json_get() {
   case "$1" in
     '@.account.login') printf '%s\n' root ;;
     '@.account.password'|'@.account.passwordConfirm') printf '%s\n' secret-password ;;
+    '@.account.consoleClaim') printf '%s\n' "$console_proof" ;;
     '@.account.authorizedKeys') printf '\n' ;;
     '@.vpn.enabled'|'@.adguard.enabled'|'@.tailscale.enabled') printf '%s\n' false ;;
     '@.vpn.vlessUrl'|'@.tailscale.authKey') printf '\n' ;;
@@ -39,10 +46,11 @@ configure_network() { :; }
 configure_vpn() { [ "$1" = false ]; }
 configure_tailscale() { [ "$1" = false ]; }
 header_json() { :; }
-apply_result="$(apply_setup </dev/null)"
+apply_result="$(apply_setup < "$TMP_ROOT/request.json")"
 printf '%s' "$apply_result" | grep '"ok":true' >/dev/null
 printf '%s' "$apply_result" | grep '"adguard":{"enabled":false,"available":false}' >/dev/null
 [ -f "$COMPLETE_FILE" ]
+[ ! -e "$CLAIM" ]
 [ -e "$ADGUARD_PROBE" ]
 
 # Enabled AdGuardHome must fail closed when the package is absent.
