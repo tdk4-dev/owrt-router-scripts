@@ -60,11 +60,54 @@ vpn_guard_shutdown_install() (
   fi
 )
 
+# nftables is not the final authority during netifd/firewall teardown. Preserve
+# the original per-interface forwarding value for this boot and hold it off
+# while any maintenance guard exists. TProxy routes to INPUT, not FORWARD.
+vpn_guard_hold_forwarding() (
+  local directory="${ROOT_PREFIX:-}/var/run/premier-router-forwarding" iface flag saved value work
+  umask 077
+  [ ! -L "$directory" ] && mkdir -p "$directory" && chmod 700 "$directory" || exit 1
+  for iface in br-lan tailscale0; do
+    flag="${ROOT_PREFIX:-}/proc/sys/net/ipv4/conf/$iface/forwarding"
+    [ -e "$flag" ] || continue
+    saved="$directory/$iface"
+    [ ! -L "$saved" ] || exit 1
+    if [ ! -f "$saved" ]; then
+      value="$(cat "$flag")" || exit 1
+      case "$value" in 0|1) ;; *) exit 1 ;; esac
+      work="$(mktemp "$directory/.forwarding.XXXXXX")" || exit 1
+      if ! printf '%s\n' "$value" > "$work" || ! mv "$work" "$saved"; then
+        rm -f "$work"
+        exit 1
+      fi
+    fi
+    printf '0\n' > "$flag" || exit 1
+  done
+)
+
+vpn_guard_release_forwarding() (
+  local directory="${ROOT_PREFIX:-}/var/run/premier-router-forwarding" iface flag saved value
+  [ ! -L "$directory" ] || exit 1
+  [ -d "$directory" ] || exit 0
+  for iface in br-lan tailscale0; do
+    saved="$directory/$iface"
+    [ ! -L "$saved" ] || exit 1
+    [ -f "$saved" ] || continue
+    value="$(cat "$saved")" || exit 1
+    case "$value" in 0|1) ;; *) exit 1 ;; esac
+    flag="${ROOT_PREFIX:-}/proc/sys/net/ipv4/conf/$iface/forwarding"
+    [ ! -e "$flag" ] || printf '%s\n' "$value" > "$flag" || exit 1
+    rm "$saved" || exit 1
+  done
+  rmdir "$directory"
+)
+
 vpn_guard_shutdown_cleanup() (
   local hook="${ROOT_PREFIX:-}/etc/rc.d/K04premier-router-guarded-shutdown" kind
   for kind in dependency rollback install; do
     vpn_guard_active "$kind" && exit 0
   done
+  vpn_guard_release_forwarding || exit 1
   if [ -e "$hook" ] || [ -L "$hook" ]; then
     [ -f "$hook" ] && [ ! -L "$hook" ] &&
       [ "$(vpn_guard_shutdown_script)" = "$(cat "$hook")" ] && rm "$hook" || exit 1
@@ -102,6 +145,7 @@ vpn_guard_arm() (
     printf 'add rule inet %s block_forward ' "$VPN_GUARD_TABLE"
     vpn_guard_rule
   } | nft -f - || exit 1
+  vpn_guard_hold_forwarding || exit 1
   sync
 )
 

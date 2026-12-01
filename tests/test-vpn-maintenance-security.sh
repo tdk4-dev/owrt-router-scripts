@@ -117,3 +117,19 @@ sh "$work/guard-shutdown" boot
 grep -Fq 'for iface in br-lan tailscale0' "$work/guard-shutdown"
 grep -Fq '/proc/sys/net/ipv4/conf/$iface/forwarding' "$work/guard-shutdown"
 printf '%s\n' 'Guarded shutdown is limited to maintained ingress interfaces and never acts on boot'
+
+ROOT_PREFIX=$prefix
+for interface in br-lan tailscale0 isolated-internal; do
+  directory="$prefix/proc/sys/net/ipv4/conf/$interface"
+  mkdir -p "$directory"
+  printf '1\n' > "$directory/forwarding"
+done
+printf '0\n' > "$prefix/proc/sys/net/ipv4/conf/tailscale0/forwarding"
+vpn_guard_hold_forwarding
+vpn_guard_hold_forwarding
+[ "$(cat "$prefix/proc/sys/net/ipv4/conf/br-lan/forwarding")" = 0 ]
+[ "$(cat "$prefix/proc/sys/net/ipv4/conf/isolated-internal/forwarding")" = 1 ]
+vpn_guard_release_forwarding
+[ "$(cat "$prefix/proc/sys/net/ipv4/conf/br-lan/forwarding")" = 1 ]
+[ "$(cat "$prefix/proc/sys/net/ipv4/conf/tailscale0/forwarding")" = 0 ]
+printf '%s\n' 'Forwarding hold is idempotent and restores each ingress setting without touching other interfaces'
