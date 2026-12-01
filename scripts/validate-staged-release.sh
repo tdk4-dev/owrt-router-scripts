@@ -320,7 +320,7 @@ if [ "$APP_VERSION" = 0.7.12 ]; then
   xray_manifest="$RELEASE_DIR/xray-dependency.json"
   "$USIGN_BIN" -q -V -p "$RELEASE_PUBLIC_KEY" -m "$xray_manifest" -x "$xray_manifest.sig" ||
     fail "Xray dependency signature invalid"
-  cmp -s "$RELEASE_DIR/apply-xray-dependency.sh" "$ROOT_DIR/scripts/apply-xray-dependency.sh" ||
+  "$ROOT_DIR/scripts/render-xray-dependency-installer.sh" | cmp -s "$RELEASE_DIR/apply-xray-dependency.sh" - ||
     fail "Xray dependency installer differs from the release source"
   xray_lock="$ROOT_DIR/release/xray-core-lock.json"
   jq -e --arg manifest "$(sha256sum "$MANIFEST" | awk '{print $1}')" \
