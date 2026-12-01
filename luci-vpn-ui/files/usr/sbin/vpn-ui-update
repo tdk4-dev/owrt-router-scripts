@@ -442,16 +442,21 @@ load_config() {
   load_config_readonly
 }
 configure_cron() {
-  local tmp="$CRON_FILE.new.$$"
+  local tmp
   load_config
   mkdir -p "$(dirname "$CRON_FILE")"
-  touch "$CRON_FILE"
-  grep -vF '/usr/sbin/vpn-ui-update auto' "$CRON_FILE" > "$tmp" 2>/dev/null || true
+  [ ! -L "$CRON_FILE" ] && { [ ! -e "$CRON_FILE" ] || [ -f "$CRON_FILE" ]; } || return 1
+  touch "$CRON_FILE" || return 1
+  tmp="$(mktemp "$CRON_FILE.new.XXXXXX")" || return 1
+  awk 'index($0, "/usr/sbin/vpn-ui-update auto") == 0 {
+    if (index($0, "/usr/sbin/vpn-ui auto-tick >/tmp/vpn-ui-auto.log 2>&1")) {
+      print "*/1 * * * * /usr/sbin/vpn-ui auto-tick >/dev/null 2>&1 || logger -t premier-router \"Scheduled VPN operation failed\""
+    } else print
+  }' "$CRON_FILE" > "$tmp" || { rm -f "$tmp"; return 1; }
   if [ "$AUTO_UPDATE" = "1" ]; then
-    printf '%s\n' '17 4 * * 0 /usr/sbin/vpn-ui-update auto >/tmp/vpn-ui-auto-update.log 2>&1' >> "$tmp"
+    printf '%s\n' '17 4 * * 0 /usr/sbin/vpn-ui-update auto >/dev/null 2>&1 || logger -t premier-router "Scheduled Router UI update failed"' >> "$tmp"
   fi
-  chmod 600 "$tmp"
-  mv "$tmp" "$CRON_FILE"
+  mv "$tmp" "$CRON_FILE" || { rm -f "$tmp"; return 1; }
   if [ "$RESTART_CRON" = "1" ]; then
     "${ROOT_PREFIX}/etc/init.d/cron" enable >/dev/null 2>&1 || true
     "${ROOT_PREFIX}/etc/init.d/cron" restart >/dev/null 2>&1 || true
@@ -2183,20 +2188,132 @@ quarantine_transaction() {
   } | atomic_from_stdin "$file"
 }
 
+rollback_guard_start() {
+  local lib="${VPN_UI_MAINTENANCE_GUARD_LIB:-${ROOT_PREFIX}/usr/libexec/premier-router/maintenance-guard.sh}"
+  if [ -r "$lib" ]; then
+    . "$lib"
+    if vpn_guard_active rollback || vpn_guard_active install ||
+      service_is_running xray-transparent ||
+      grep -Eq '^xray-transparent (true|false) true$' "$TXN_DIR/rollback/services"; then
+      vpn_guard_arm rollback || return 1
+      ROLLBACK_GUARD_ARMED=true
+    fi
+    return 0
+  fi
+  # The source-only harness may execute with a synthetic root with no package
+  # installed. A live system may not proceed without the library.
+  [ -n "$ROOT_PREFIX" ] && [ "${PREMIER_ROUTER_HOST_TEST:-0}" = 1 ]
+}
+
+rollback_interception_ready() {
+  service_is_running xray-transparent &&
+    [ "$(nft list chain inet xray_transparent tproxy_prerouting 2>/dev/null |
+      grep -c 'tproxy.*:12345')" -ge 2 ] &&
+    nft list chain inet xray_transparent dns_prerouting 2>/dev/null |
+      grep -q 'redirect to :53' &&
+    { service_is_running xray || service_is_running xray-exit-st; }
+}
+
+rollback_interception_wait() {
+  local attempts=1
+  while ! rollback_interception_ready; do
+    [ "$attempts" -lt 20 ] || return 1
+    sleep 1
+    attempts=$((attempts + 1))
+  done
+}
+
+rollback_guard_finish() {
+  [ "$ROLLBACK_GUARD_ARMED" = true ] || return 0
+  if grep -Eq '^xray-transparent (true|false) true$' "$TXN_DIR/rollback/services" &&
+      ! rollback_interception_wait; then
+    set_error rollback interception_not_ready "restored VPN interception did not become ready; forwarding guard retained"
+    return 1
+  fi
+  if ! { vpn_guard_clear install && vpn_guard_clear rollback; }; then
+    set_error rollback forwarding_guard_cleanup_failed "restored services verified but forwarding guard cleanup failed"
+    return 1
+  fi
+}
+
+# OpenWrt runs S* sequentially. Resume after S19firewall has loaded the
+# persistent forward drop and S20network has started netifd, before the
+# published package's unpadded S5premier-router-update-recovery.
+ROLLBACK_BOOT_HOOK=/etc/rc.d/S49premier-router-rollback-resume
+
+rollback_boot_script() {
+  cat <<EOF
+#!/bin/sh
+set -eu
+case "\${1:-}" in boot|start) ;; *) exit 0 ;; esac
+base=/root/premier-router-updates
+transaction=$J_TRANSACTION_ID
+[ "\$(sed -n '1p' "\$base/active-transaction")" = "\$transaction" ] || exit 1
+journal="\$base/\$transaction/state.json"
+[ -f "\$journal" ] && [ ! -L "\$journal" ] || exit 1
+case "\$(jsonfilter -i "\$journal" -e '@.state')" in
+  rollback_pending|rolling_back|rolled_back) ;;
+  *) exit 0 ;;
+esac
+resume="\$base/\$transaction/rollback.sh"
+[ -f "\$resume" ] && [ ! -L "\$resume" ] || exit 1
+exec /bin/sh "\$resume"
+EOF
+}
+
+rollback_boot_register() (
+  [ -z "$ROOT_PREFIX" ] || exit 0
+  [ "$PERSIST_ROOT" = /root/premier-router-updates ] || exit 1
+  local hook="$ROLLBACK_BOOT_HOOK" work
+  [ -d /etc/rc.d ] && [ ! -L /etc/rc.d ] &&
+    regular_nonsymlink_file "$TXN_DIR/rollback.sh" || exit 1
+  umask 077
+  work="$(mktemp /etc/rc.d/.premier-rollback-resume.XXXXXX)" || exit 1
+  trap 'rm -f "$work"' EXIT
+  trap 'exit 1' HUP INT TERM
+  rollback_boot_script > "$work" || exit 1
+  if [ -e "$hook" ] || [ -L "$hook" ]; then
+    regular_nonsymlink_file "$hook" && cmp -s "$work" "$hook" || exit 1
+  else
+    chmod 700 "$work" && mv "$work" "$hook" || exit 1
+  fi
+  sync
+)
+
+rollback_boot_clear() {
+  [ -z "$ROOT_PREFIX" ] || return 0
+  local hook="$ROLLBACK_BOOT_HOOK"
+  if [ -e "$hook" ] || [ -L "$hook" ]; then
+    regular_nonsymlink_file "$hook" &&
+      [ "$(rollback_boot_script)" = "$(cat "$hook")" ] && rm "$hook" || return 1
+    sync
+  fi
+}
+
 rollback_transaction() {
-  local transaction="$1"
+  local transaction="$1" ROLLBACK_GUARD_ARMED=false
   valid_transaction_id "$transaction" || return 1
   TXN_DIR="$PERSIST_ROOT/$transaction"
   JOURNAL="$TXN_DIR/state.json"
   journal_load "$JOURNAL" || return 1
   [ "$J_TRANSACTION_ID" = "$transaction" ] && [ "$J_MUTATION_STARTED" = true ] || return 1
+  rollback_guard_start || {
+    set_error rollback forwarding_guard_failed "could not establish the persistent rollback forwarding guard"
+    return 1
+  }
   if [ "$J_STATE" = rolled_back ]; then
     services_match_wait || return 1
-    if [ "$J_SOURCE_TYPE" = ipk ]; then validate_ipk_source; else validate_legacy_source; fi
+    if [ "$J_SOURCE_TYPE" = ipk ]; then validate_ipk_source; else validate_legacy_source; fi &&
+      rollback_guard_finish && rollback_boot_clear
     return $?
   fi
+  rollback_boot_register || {
+    set_error rollback recovery_hook_failed "could not persist the rollback boot continuation"
+    return 1
+  }
   J_ROLLBACK_STATUS=running
   set_state rolling_back || return 1
+  [ -n "$ROOT_PREFIX" ] || sync
   if [ "$J_SOURCE_TYPE" = ipk ]; then
     restore_ipks || {
       J_ROLLBACK_STATUS=failed
@@ -2251,8 +2368,14 @@ rollback_transaction() {
       return 1
     }
   fi
+  rollback_guard_finish || {
+    J_ROLLBACK_STATUS=failed
+    set_state recovery_required
+    return 1
+  }
   J_ROLLBACK_STATUS=succeeded
   set_state rolled_back || return 1
+  rollback_boot_clear || return 1
   quarantine_transaction
 }
 

@@ -19,7 +19,7 @@ PUBLISH_VERIFIED_RELEASE="${PUBLISH_VERIFIED_RELEASE:-0}"
 VALIDATE_STAGED_RELEASE="${VALIDATE_STAGED_RELEASE:-1}"
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-[[ "${VERSION%%-rc.*}" == 0.7.11 ]] || fail "publisher is scoped to Router UI 0.7.11"
+[[ "${VERSION%%-rc.*}" == 0.7.11 || "$VERSION" == 0.7.12 ]] || fail "unsupported Router UI release version"
 [[ "$TAG" == "vpn-panel-v$VERSION" ]] || fail "tag $TAG does not match VERSION $VERSION"
 [[ -d "$RELEASE_DIR" ]] || fail "staged release directory is missing"
 [[ -z "$(git -C "$ROOT_DIR" status --porcelain)" ]] || fail "publisher refuses a dirty source tree"
@@ -34,7 +34,7 @@ git -C "$ROOT_DIR" merge-base --is-ancestor "$TAG_COMMIT" origin/main ||
 validate_release() {
   local directory="$1" channel package signer
   case "$VERSION" in
-    0.7.11-rc.24|0.7.11)
+    0.7.11-rc.24|0.7.11|0.7.12)
       channel=stable
       [[ "$VERSION" != *-rc.* ]] || channel=candidate
       package="$(sed -n '1p' "$ROOT_DIR/luci-vpn-ui/PACKAGE_VERSION" | tr -d '\r\n')"

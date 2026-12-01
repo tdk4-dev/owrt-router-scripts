@@ -1,0 +1,185 @@
+name: Sign reviewed Router UI packages from main
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact source and workflow commit SHA
+        required: true
+        type: string
+      app_version:
+        description: Expected application version (RC24 or future stable)
+        required: true
+        default: 0.7.11
+        type: string
+      package_version:
+        description: Expected opkg version
+        required: true
+        default: 0.7.11-1
+        type: string
+      channel:
+        description: Expected channel
+        required: true
+        default: stable
+        type: choice
+        options: [candidate, stable]
+      artifact_id:
+        description: Immutable unsigned package artifact ID from the protected main build
+        required: true
+        type: string
+      artifact_zip_sha256:
+        description: Independently reviewed SHA-256 of the unsigned artifact ZIP
+        required: true
+        type: string
+      custody_confirmed:
+        description: Operator confirms two verified encrypted backups and recovery proof exist
+        required: true
+        default: false
+        type: boolean
+      custody_record_sha256:
+        description: SHA-256 of the private operator custody record (never its contents or location)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: router-ui-production-sign-${{ inputs.source_sha }}
+  cancel-in-progress: false
+
+env:
+  APP_VERSION: ${{ inputs.app_version }}
+  PACKAGE_VERSION: ${{ inputs.package_version }}
+  RELEASE_CHANNEL: ${{ inputs.channel }}
+  ROUTER_UI_SIGNING_KEY_ID: production-2026-07
+  LC_ALL: C
+  TZ: UTC
+
+
+jobs:
+  verify-main-input:
+    if: github.ref == 'refs/heads/main' && github.ref_protected && inputs.source_sha == github.sha
+    runs-on: ubuntu-24.04
+    outputs:
+      source_tree: ${{ steps.verify.outputs.tree }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the independently reviewed protected-main artifact before approval
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          ARTIFACT_ZIP_SHA256: ${{ inputs.artifact_zip_sha256 }}
+          CUSTODY_CONFIRMED: ${{ inputs.custody_confirmed }}
+          CUSTODY_RECORD_SHA256: ${{ inputs.custody_record_sha256 }}
+        run: |
+          set -eu
+          test "$CUSTODY_CONFIRMED" = true
+          printf '%s' "$CUSTODY_RECORD_SHA256" | grep -Eq '^[0-9a-f]{64}$'
+          ./scripts/verify-production-signing-input.sh
+          printf 'tree=%s\n' "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+  sign-and-stage:
+    needs: verify-main-input
+    if: github.ref == 'refs/heads/main' && github.ref_protected && inputs.source_sha == github.sha
+    runs-on: ubuntu-24.04
+    environment: router-ui-production-signing
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Reverify the artifact and prepare tools without signing authority
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          ARTIFACT_ZIP_SHA256: ${{ inputs.artifact_zip_sha256 }}
+        run: |
+          set -eu
+          ./scripts/verify-production-signing-input.sh
+          sudo apt-get update
+          sudo apt-get install -y jq cmake
+          USIGN_INSTALL_DIR="$RUNNER_TEMP/bin" ./scripts/install-ci-usign.sh
+          if [ "$APP_VERSION" = 0.7.12 ]; then
+            ./scripts/prepare-pinned-xray-inputs.sh "$RUNNER_TEMP/xray-inputs"
+          fi
+      - name: Sign only retained canonical bytes with the derived production fingerprint
+        env:
+          RELEASE_SECRET_KEY_DATA: ${{ secrets.ROUTER_UI_USIGN_SECRET_KEY }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_TREE: ${{ needs.verify-main-input.outputs.source_tree }}
+          CUSTODY_RECORD_SHA256: ${{ inputs.custody_record_sha256 }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          ARTIFACT_ZIP_SHA256: ${{ inputs.artifact_zip_sha256 }}
+          USIGN_BIN: ${{ runner.temp }}/bin/usign
+          STRICT_RELEASE: '1'
+          REQUIRE_IMAGES: '0'
+        run: |
+          set -eu
+          set +x
+          umask 077
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          if [ "$APP_VERSION" = 0.7.12 ]; then
+            export ROUTER_UI_XRAY_INPUT_DIR="$RUNNER_TEMP/xray-inputs"
+          fi
+          python3 scripts/verify-router-ui-package-candidate.py source \
+            --source-sha "$SOURCE_SHA" --source-tree "$SOURCE_TREE" \
+            --app-version "$APP_VERSION" --package-version "$PACKAGE_VERSION" \
+            --channel "$RELEASE_CHANNEL" >/dev/null
+          signing_dir="$(mktemp -d /dev/shm/router-ui-signing.XXXXXX)"
+          export ROUTER_UI_SIGNING_KEY="$signing_dir/signing-key.sec"
+          cleanup_secret() { rm -f "$ROUTER_UI_SIGNING_KEY"; rmdir "$signing_dir"; }
+          trap cleanup_secret EXIT
+          trap 'exit 129' HUP
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          printf '%s\n' "$RELEASE_SECRET_KEY_DATA" > "$ROUTER_UI_SIGNING_KEY"
+          unset RELEASE_SECRET_KEY_DATA
+          chmod 600 "$ROUTER_UI_SIGNING_KEY"
+          export SOURCE_COMMIT="$SOURCE_SHA" EXPECTED_SOURCE_COMMIT="$SOURCE_SHA"
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          export IPK_DIR="$RUNNER_TEMP/canonical/ipk" FEED_DIR="$RUNNER_TEMP/canonical/feed"
+          export INSTALLED_SET_DIR="$RUNNER_TEMP/installed-set" OUT_DIR="$RUNNER_TEMP/installed-set"
+          export OUT_ROOT="$RUNNER_TEMP/empty-stage-root"
+          export RELEASE_DIR="$RUNNER_TEMP/prepared/release-v$APP_VERSION"
+          unset FACTORY_PRODUCT_VERSION
+          ./scripts/sign-opkg-feed.sh
+          ./scripts/stage-installed-package-set.sh
+          ./scripts/stage-router-release.sh
+          cleanup_secret
+          trap - EXIT HUP INT TERM
+          test ! -e "$ROUTER_UI_SIGNING_KEY" && test ! -e "$signing_dir"
+          python3 scripts/verify-router-ui-package-candidate.py artifacts \
+            --source-sha "$SOURCE_SHA" --source-tree "$SOURCE_TREE" \
+            --app-version "$APP_VERSION" --package-version "$PACKAGE_VERSION" \
+            --channel "$RELEASE_CHANNEL" --release-dir "$RELEASE_DIR" --usign-bin "$USIGN_BIN" \
+            > "$RUNNER_TEMP/prepared/package-candidate.json"
+          cp "$RUNNER_TEMP/canonical/reproducibility.json" "$RUNNER_TEMP/prepared/"
+          cp -R "$RUNNER_TEMP/canonical/build-provenance" "$RUNNER_TEMP/prepared/"
+          jq -n --arg source "$SOURCE_SHA" --arg tree "$SOURCE_TREE" \
+            --arg workflow_sha "$GITHUB_SHA" --arg workflow_ref "$GITHUB_WORKFLOW_REF" \
+            --arg repository "$GITHUB_REPOSITORY" --arg run_id "$GITHUB_RUN_ID" \
+            --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg unsigned_artifact_id "$ARTIFACT_ID" \
+            --arg unsigned_artifact_sha256 "$ARTIFACT_ZIP_SHA256" \
+            '{source_sha:$source,source_tree:$tree,workflow_sha:$workflow_sha,
+              workflow_ref:$workflow_ref,repository:$repository,run_id:$run_id,run_attempt:$run_attempt,
+              unsigned_artifact_id:$unsigned_artifact_id,unsigned_artifact_sha256:$unsigned_artifact_sha256}' \
+            > "$RUNNER_TEMP/prepared/workflow-provenance.json"
+          jq -n --arg record "$CUSTODY_RECORD_SHA256" \
+            '{operator_attested:true,custody_record_sha256:$record}' \
+            > "$RUNNER_TEMP/prepared/custody-attestation.json"
+          echo 'Private signed package preparation passed; VM and hardware qualification remain pending.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: prepared-router-ui-package-candidate-${{ inputs.source_sha }}
+          path: ${{ runner.temp }}/prepared/
+          if-no-files-found: error
+          retention-days: 30

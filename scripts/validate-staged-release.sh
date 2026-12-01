@@ -44,7 +44,10 @@ strict_trust_script_matches() {
 }
 for tool in awk cmp find grep gzip jq sed sha256sum sort tar wc "$USIGN_BIN"; do need "$tool"; done
 
-[ "${APP_VERSION%%-rc.*}" = 0.7.11 ] || fail "validator is scoped to Router UI 0.7.11"
+case "$APP_VERSION:$PKG_VERSION" in
+  0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1|0.7.11:0.7.11-*|0.7.11-rc.*:0.7.11~rc*-*) ;;
+  *) fail "unsupported Router UI release identity: $APP_VERSION / $PKG_VERSION" ;;
+esac
 case "$RELEASE_CHANNEL" in candidate|stable) ;; *) fail "unsupported release channel: $RELEASE_CHANNEL" ;; esac
 [ -d "$RELEASE_DIR" ] || fail "missing release directory: $RELEASE_DIR"
 for file in router-release-manifest.json router-release-manifest.json.sig \
@@ -157,11 +160,18 @@ if [ -n "${FACTORY_PRODUCT_VERSION:-}" ]; then
 fi
 
 printf "DISTRIB_RELEASE='%s'\nDISTRIB_TARGET='x86/64'\n" "$OPENWRT_VERSION" > "$WORK/openwrt_release"
+source_version=0.7.10
+source_protocol=1
+if [ "${APP_VERSION%%-rc.*}" = 0.7.12 ]; then
+  source_version=0.7.11
+  source_protocol=2
+fi
 PREMIER_ROUTER_HOST_TEST=1 PR_USIGN_BIN="$USIGN_BIN" \
   PR_OPENWRT_RELEASE_FILE="$WORK/openwrt_release" \
-  sh -c '. "$1"; pr_manifest_validate "$2" "$3" 0.7.10 1' sh \
+  sh -c '. "$1"; pr_manifest_validate "$2" "$3" "$4" "$5"' sh \
   "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/update-lib.sh" \
-  "$MANIFEST" "$EXPECTED_RELEASE_KEY_ID" || fail "manifest semantic validation failed"
+  "$MANIFEST" "$EXPECTED_RELEASE_KEY_ID" "$source_version" "$source_protocol" ||
+  fail "manifest semantic validation failed"
 
 jq -e --arg version "$APP_VERSION" --arg package "$PKG_VERSION" \
   --arg channel "$RELEASE_CHANNEL" \
@@ -182,7 +192,21 @@ jq -e --arg version "$APP_VERSION" --arg package "$PKG_VERSION" \
   ([.packages[].install_order] == [1,2,3]) and
   ([.packages[].name] == ["premier-router-core","luci-app-premier-router","premier-router-setup"])
 ' "$MANIFEST" >/dev/null || fail "manifest authority fields mismatch"
-if [ "$RELEASE_CHANNEL" = stable ]; then
+if [ "$APP_VERSION" = 0.7.12 ]; then
+  jq -e '
+    .channel == "stable" and .images == [] and
+    .supported_targets == ["x86/64","mediatek/filogic"] and
+    .supported_openwrt == {min:"24.10.5",max:"24.10.8"} and
+    .transitions == [{source_version:"0.7.11",source_protocol:2,mode:"package-v2"}]
+  ' "$MANIFEST" >/dev/null || fail "0.7.12 patch scope mismatch"
+elif [ "$APP_VERSION" = 0.7.12-rc.1 ] || [ "$APP_VERSION" = 0.7.12-rc.2 ]; then
+  jq -e '
+    .channel == "candidate" and .images == [] and
+    .supported_targets == ["x86/64","mediatek/filogic"] and
+    .supported_openwrt == {min:"24.10.5",max:"24.10.8"} and
+    .transitions == [{source_version:"0.7.11",source_protocol:2,mode:"package-v2"}]
+  ' "$MANIFEST" >/dev/null || fail "0.7.12 RC scope mismatch"
+elif [ "$RELEASE_CHANNEL" = stable ]; then
   jq -e '
     .app_version == "0.7.11" and .package_version == "0.7.11-1" and
     any(.transitions[];
@@ -290,8 +314,47 @@ for package in $PROJECT_PACKAGES; do
     "$RELEASE_DIR/router-ui-packages.txt" || fail "canonical package manifest mismatch for $package"
   index=$((index + 1))
 done
-[ "$(find "$RELEASE_DIR" -maxdepth 1 -type f -name '*.ipk' | wc -l | tr -d ' ')" = 3 ] ||
-  fail "flat release must contain exactly three IPKs"
+expected_ipks=3
+if [ "$APP_VERSION" = 0.7.12 ]; then
+  expected_ipks=7
+  xray_manifest="$RELEASE_DIR/xray-dependency.json"
+  "$USIGN_BIN" -q -V -p "$RELEASE_PUBLIC_KEY" -m "$xray_manifest" -x "$xray_manifest.sig" ||
+    fail "Xray dependency signature invalid"
+  "$ROOT_DIR/scripts/render-xray-dependency-installer.sh" | cmp -s "$RELEASE_DIR/apply-xray-dependency.sh" - ||
+    fail "Xray dependency installer differs from the release source"
+  xray_lock="$ROOT_DIR/release/xray-core-lock.json"
+  jq -e --arg manifest "$(sha256sum "$MANIFEST" | awk '{print $1}')" \
+    --arg commit "$MANIFEST_COMMIT" --slurpfile lock "$xray_lock" '
+    .schema_version == 1 and .kind == "router-ui-xray-dependency" and
+    .candidate_manifest_sha256 == $manifest and .source_commit == $commit and
+    .xray_version == $lock[0].version and .rollback_version == $lock[0].rollback_version and
+    (.packages | keys) == ($lock[0].architectures | keys)
+  ' "$xray_manifest" >/dev/null || fail "Xray dependency provenance mismatch"
+  for arch in x86_64 aarch64_cortex-a53; do
+    for role in upgrade rollback; do
+      case "$role" in
+        upgrade) version="$(jq -er .version "$xray_lock")" ;;
+        rollback) version="$(jq -er .rollback_version "$xray_lock")" ;;
+      esac
+      file="xray-core_${version}_$arch.ipk"
+      path="$RELEASE_DIR/$file"
+      [ -s "$path" ] && [ ! -L "$path" ] || fail "missing Xray IPK: $file"
+      binary="$(ipk_data "$path" | tar -xzOf - ./usr/bin/xray | sha256sum | awk '{print $1}')"
+      jq -e --arg arch "$arch" --arg role "$role" --arg file "$file" \
+        --arg size "$(wc -c < "$path" | tr -d ' ')" --arg sha "$(sha256sum "$path" | awk '{print $1}')" \
+        --arg elf "$binary" --slurpfile lock "$xray_lock" '
+        .packages[$arch] as $entry | $lock[0].architectures[$arch] as $pin |
+        $entry.target == $pin.target and
+        ($entry[$role] | .filename == $file and (.size | tostring) == $size and
+          .sha256 == $sha and .binary_sha256 == $elf and
+          (if $role == "upgrade" then .binary_sha256 == $pin.binary_sha256 and .binary_size == $pin.binary_size
+           else .sha256 == $pin.stock_sha256 end))
+      ' "$xray_manifest" >/dev/null || fail "Xray dependency mismatch: $file"
+    done
+  done
+fi
+[ "$(find "$RELEASE_DIR" -maxdepth 1 -type f -name '*.ipk' | wc -l | tr -d ' ')" = "$expected_ipks" ] ||
+  fail "unexpected flat release IPK count"
 
 INSTALLED_MANIFEST="$RELEASE_DIR/installed-manifest.json"
 jq -e --arg version "$APP_VERSION" --arg package "$PKG_VERSION" \

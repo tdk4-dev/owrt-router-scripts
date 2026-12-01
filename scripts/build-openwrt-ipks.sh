@@ -51,18 +51,16 @@ pr_select_active_public_key || exit 1
   printf 'luci-vpn-ui/VERSION is empty\n' >&2
   exit 1
 }
-[ "${APP_VERSION%%-rc.*}" = "0.7.11" ] || {
-  printf '0.7.11 bridge package build refuses app version %s\n' "$APP_VERSION" >&2
-  exit 1
-}
-printf '%s' "$APP_VERSION" | grep -Eq '^0\.7\.11(-rc\.[0-9]+)?$' || {
-  printf '0.7.11 bridge package build refuses malformed app version %s\n' "$APP_VERSION" >&2
-  exit 1
-}
-printf '%s' "$PKG_VERSION" | grep -Eq '^0\.7\.11(~rc[0-9]+)?-[0-9]+$' || {
-  printf '0.7.11 bridge package build refuses malformed package version %s\n' "$PKG_VERSION" >&2
-  exit 1
-}
+case "$APP_VERSION:$PKG_VERSION" in
+  0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1) ;;
+  *)
+    printf '%s' "$APP_VERSION:$PKG_VERSION" |
+      grep -Eq '^0\.7\.11(-rc\.[0-9]+)?:0\.7\.11(~rc[0-9]+)?-[0-9]+$' || {
+      printf 'Unsupported package build identity: %s / %s\n' "$APP_VERSION" "$PKG_VERSION" >&2
+      exit 1
+    }
+    ;;
+esac
 case "$SOURCE_DIRTY" in true|false) ;; *)
   printf 'SOURCE_DIRTY must be true or false\n' >&2
   exit 1
@@ -175,6 +173,54 @@ if [ "${PREMIER_ROUTER_HOST_TEST:-0}" = 1 ]; then
 fi
 case "$root_prefix" in ""|/*) ;; *) exit 1 ;; esac
 
+EOF
+  if [ "${APP_VERSION%%-rc.*}" = 0.7.12 ]; then
+    xray_version="$(jq -er .version "$ROOT_DIR/release/xray-core-lock.json")"
+    xray_amd64="$(jq -er .architectures.x86_64.binary_sha256 "$ROOT_DIR/release/xray-core-lock.json")"
+    xray_arm64="$(jq -er '.architectures["aarch64_cortex-a53"].binary_sha256' "$ROOT_DIR/release/xray-core-lock.json")"
+    printf 'required_xray_version=%s\nrequired_xray_amd64=%s\nrequired_xray_arm64=%s\n' \
+      "$xray_version" "$xray_amd64" "$xray_arm64" >> "$control_dir/preinst"
+    cat >> "$control_dir/preinst" <<'EOF'
+if [ -z "$root_prefix" ]; then
+  # The outer opkg install holds its lock while executing preinst.
+  installed_xray="$(awk '
+    BEGIN { RS=""; FS="\n" }
+    {
+      name=version=status=""
+      for (i=1; i<=NF; i++) {
+        if ($i ~ /^Package: /) name=substr($i,10)
+        if ($i ~ /^Version: /) version=substr($i,10)
+        if ($i ~ /^Status: /) status=substr($i,9)
+      }
+      if (name == "xray-core" && status ~ / installed$/) print version
+    }
+  ' /usr/lib/opkg/status)"
+  case "$(uname -m)" in
+    x86_64) required_xray_hash="$required_xray_amd64" ;;
+    aarch64) required_xray_hash="$required_xray_arm64" ;;
+    *) exit 1 ;;
+  esac
+  if [ "$installed_xray" != "$required_xray_version" ] ||
+    [ "$(sha256sum /usr/bin/xray 2>/dev/null | awk '{print $1}')" != "$required_xray_hash" ]; then
+    printf '%s\n' 'Install the verified Xray dependency for this release before applying the Router UI IPKs.' >&2
+    exit 1
+  fi
+fi
+EOF
+  fi
+  if [ "$APP_VERSION" = 0.7.12 ]; then
+    cat "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/maintenance-guard.sh" >> "$control_dir/preinst"
+    cat >> "$control_dir/preinst" <<'EOF'
+if [ -z "$root_prefix" ] && nft list table inet xray_transparent >/dev/null 2>&1; then
+  vpn_guard_arm install || {
+    printf '%s\n' 'Could not guard IPv4 forwarding before Router UI maintenance.' >&2
+    exit 1
+  }
+fi
+EOF
+  fi
+  cat >> "$control_dir/preinst" <<'EOF'
+
 snapshot_transparent_init_prestate() {
   active="$root_prefix/root/premier-router-updates/active-transaction"
   [ -f "$active" ] && [ ! -L "$active" ] || return 0
@@ -277,6 +323,17 @@ snapshot_transparent_init_prestate() {
 
 EOF
   cat "$ROOT_DIR/scripts/transparent-init-migration.sh" >> "$control_dir/preinst"
+  if [ "$APP_VERSION" = 0.7.12 ]; then
+    cat "$ROOT_DIR/scripts/legacy-vpn-gate.sh" >> "$control_dir/preinst"
+    cat >> "$control_dir/preinst" <<'EOF'
+if [ -z "$root_prefix" ] && [ "$(cat /usr/share/vpn-ui/version 2>/dev/null || true)" = 0.7.11 ]; then
+  legacy_gate_prepared /usr/sbin/vpn-ui /root/premier-router-updates || {
+    printf '%s\n' 'Run the signed Xray prerequisite to serialize VPN operations before applying 0.7.12.' >&2
+    exit 1
+  }
+fi
+EOF
+  fi
   cat >> "$control_dir/preinst" <<'EOF'
 transparent_init_check "$root_prefix/etc/init.d/xray-transparent" || {
   printf '%s\n' 'unsupported or unsafe transparent-proxy init; refusing migration' >&2
@@ -284,14 +341,15 @@ transparent_init_check "$root_prefix/etc/init.d/xray-transparent" || {
 }
 snapshot_transparent_init_prestate
 
-marker_dir="$root_prefix/tmp"
-marker="$marker_dir/premier-router-core-conffile-prestate"
+marker_dir="$root_prefix/etc/premier-router"
+marker="$marker_dir/core-conffile-prestate"
+umask 077
+mkdir -p "$marker_dir"
 [ -d "$marker_dir" ] && [ ! -L "$marker_dir" ] || exit 1
 if [ -e "$marker" ] || [ -L "$marker" ]; then
   [ -f "$marker" ] && [ ! -L "$marker" ] || exit 1
 fi
-tmp="$marker.new.$$"
-[ ! -e "$tmp" ] && [ ! -L "$tmp" ] || exit 1
+tmp="$(mktemp "$marker_dir/.core-conffile-prestate.XXXXXX")"
 cleanup_marker_tmp() {
   [ -z "${tmp:-}" ] || rm -f "$tmp"
 }
@@ -321,6 +379,61 @@ UPDATE_DEFAULT_SHA256='$update_default_sha256'
 TRANSPARENT_DEFAULT_SHA256='$(sha256sum "$ROOT_DIR/luci-vpn-ui/files/etc/init.d/xray-transparent" | awk '{print $1}')'
 EOF
   cat "$ROOT_DIR/scripts/transparent-init-migration.sh" >> "$control_dir/postinst"
+  if [ "$APP_VERSION" = 0.7.12 ]; then
+    cat >> "$control_dir/postinst" <<'EOF'
+restore_source_cron_preimage() (
+  local rollback="$1" cron_dir=/etc/crontabs archive expected work
+  archive="$rollback/protected-state.tar.gz"
+  [ -f "$archive" ] && [ ! -L "$archive" ] &&
+    [ -f "$rollback/protected.sha256" ] && [ ! -L "$rollback/protected.sha256" ] || exit 1
+  expected="$(awk '$2 == "etc/crontabs/root" { print $1 }' "$rollback/protected.sha256")"
+  # A source with no root crontab needs no correction.
+  [ -n "$expected" ] || exit 0
+  [ -d "$cron_dir" ] && [ ! -L "$cron_dir" ] || exit 1
+  [ "$(tar -tzf "$archive" | grep -Fxc etc/crontabs/root)" -eq 1 ] || exit 1
+  work="$(mktemp -d "$cron_dir/.source-cron.XXXXXX")" || exit 1
+  trap 'rm -rf "$work"' EXIT
+  trap 'exit 1' HUP INT TERM
+  tar -xzpf "$archive" -C "$work" etc/crontabs/root &&
+    [ -f "$work/etc/crontabs/root" ] && [ ! -L "$work/etc/crontabs/root" ] &&
+    [ "$(sha256sum "$work/etc/crontabs/root" | awk '{print $1}')" = "$expected" ] &&
+    mv "$work/etc/crontabs/root" "$cron_dir/root"
+)
+
+attach_guarded_rollback_entrypoint() {
+  local active directory transaction rollback tmp
+  active=/root/premier-router-updates/active-transaction
+  [ -e "$active" ] || return 0
+  [ -f "$active" ] && [ ! -L "$active" ] || return 1
+  transaction="$(sed -n '1p' "$active")"
+  printf '%s\n' "$transaction" | grep -Eq '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$' || return 1
+  directory="/root/premier-router-updates/$transaction"
+  rollback="$directory/rollback"
+  [ -f "$directory/state.json" ] && [ ! -L "$directory/state.json" ] || return 1
+  grep -Fqx '  "state":"applying",' "$directory/state.json" || return 0
+  [ -d "$rollback" ] && [ ! -L "$rollback" ] &&
+    [ -f "$directory/rollback.sh" ] && [ ! -L "$directory/rollback.sh" ] || return 1
+  cp /usr/sbin/vpn-ui-update "$rollback/hardened-supervisor" &&
+    cp /usr/libexec/premier-router/update-lib.sh "$rollback/hardened-update-lib.sh" &&
+    cp /usr/libexec/premier-router/maintenance-guard.sh "$rollback/maintenance-guard.sh" &&
+    chmod 700 "$rollback/hardened-supervisor" "$rollback/hardened-update-lib.sh" "$rollback/maintenance-guard.sh" || return 1
+  tmp="$(mktemp "$directory/.rollback.XXXXXX")" || return 1
+  {
+    printf '%s\n' '#!/bin/sh' 'set -eu'
+    printf 'export VPN_UI_UPDATE_LIB=%s/hardened-update-lib.sh\n' "$rollback"
+    printf 'export VPN_UI_MAINTENANCE_GUARD_LIB=%s/maintenance-guard.sh\n' "$rollback"
+    printf 'exec %s/hardened-supervisor rollback %s\n' "$rollback" "$transaction"
+  } > "$tmp" && chmod 700 "$tmp" && mv "$tmp" "$directory/rollback.sh" || {
+    rm -f "$tmp"
+    return 1
+  }
+  # 0.7.11's remove hook strips the managed cron lines before installing
+  # the candidate. Restore the exact journal preimage before validation.
+  restore_source_cron_preimage "$rollback" || return 1
+  preserve_source_cron=1
+}
+EOF
+  fi
   cat >> "$control_dir/postinst" <<'EOF'
 [ -n "${IPKG_INSTROOT:-}" ] && exit 0
 
@@ -330,7 +443,7 @@ if [ "${PREMIER_ROUTER_HOST_TEST:-0}" = 1 ]; then
 fi
 case "$root_prefix" in ""|/*) ;; *) exit 1 ;; esac
 
-marker="$root_prefix/tmp/premier-router-core-conffile-prestate"
+marker="$root_prefix/etc/premier-router/core-conffile-prestate"
 cleanup_conffile_marker() {
   if [ -f "$marker" ] && [ ! -L "$marker" ]; then
     rm -f "$marker"
@@ -370,13 +483,20 @@ transparent_init_migrate "$root_prefix/etc/init.d/xray-transparent" "$TRANSPAREN
 cleanup_conffile_marker
 trap - EXIT HUP INT TERM
 
+preserve_source_cron=0
+if [ -z "$root_prefix" ] && command -v attach_guarded_rollback_entrypoint >/dev/null; then
+  attach_guarded_rollback_entrypoint || exit 1
+fi
+
 VPN_UI_ROOT_PREFIX="$root_prefix" \
-  "$root_prefix/usr/sbin/vpn-ui" metadata-init >/tmp/premier-router-metadata-init.log 2>&1 || true
+  "$root_prefix/usr/sbin/vpn-ui" metadata-init >/dev/null 2>&1 ||
+  logger -t premier-router 'Package metadata initialization failed' || true
 VPN_UI_ROOT_PREFIX="$root_prefix" \
   "$root_prefix/usr/sbin/vpn-ui" metadata-installed package-first-local-ipk \
-    >/tmp/premier-router-installed-metadata.log 2>&1 || true
+    >/dev/null 2>&1 ||
+  logger -t premier-router 'Installed package metadata update failed' || true
 
-if [ "${PREMIER_ROUTER_PRESERVE_CRON:-0}" = 1 ]; then
+if [ "${PREMIER_ROUTER_PRESERVE_CRON:-0}" = 1 ] || [ "$preserve_source_cron" = 1 ]; then
   "$root_prefix/etc/init.d/premier-router-update-recovery" enable
   exit 0
 fi
@@ -400,7 +520,7 @@ cleanup_cron_tmp() {
 trap cleanup_cron_tmp EXIT
 trap 'exit 1' HUP INT TERM
 awk 'index($0, "/usr/sbin/vpn-ui auto-tick") == 0 { print }' "$cron" > "$tmp"
-printf '%s\n' '*/1 * * * * /usr/sbin/vpn-ui auto-tick >/tmp/vpn-ui-auto.log 2>&1' >> "$tmp"
+printf '%s\n' '*/1 * * * * /usr/sbin/vpn-ui auto-tick >/dev/null 2>&1 || logger -t premier-router "Scheduled VPN operation failed"' >> "$tmp"
 chmod 600 "$tmp"
 mv "$tmp" "$cron"
 tmp=""
@@ -645,6 +765,8 @@ copy_file "$ROOT_DIR/luci-vpn-ui/files/etc/init.d/xray-transparent" \
   "$CORE_ROOT/etc/init.d/xray-transparent" 755
 copy_file "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/transparent-routing.sh" \
   "$CORE_ROOT/usr/libexec/premier-router/transparent-routing.sh" 755
+copy_file "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/maintenance-guard.sh" \
+  "$CORE_ROOT/usr/libexec/premier-router/maintenance-guard.sh" 755
 copy_file "$ROOT_DIR/luci-vpn-ui/files/etc/hotplug.d/dhcp/90-vpn-ui-device-bypass" \
   "$CORE_ROOT/etc/hotplug.d/dhcp/90-vpn-ui-device-bypass" 755
 copy_file "$ROOT_DIR/luci-vpn-ui/files/usr/share/vpn-ui/version" "$CORE_ROOT/usr/share/vpn-ui/version" 644

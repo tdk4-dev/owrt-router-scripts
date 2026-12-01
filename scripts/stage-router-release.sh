@@ -31,7 +31,10 @@ fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || fail "missing required command: $1"; }
 for tool in awk cmp cp date find grep gzip jq sed sha256sum sort tar wc "$USIGN_BIN"; do need "$tool"; done
 
-[ "${APP_VERSION%%-rc.*}" = 0.7.11 ] || fail "stage script is scoped to Router UI 0.7.11"
+case "$APP_VERSION:$PKG_VERSION" in
+  0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1|0.7.11:0.7.11-*|0.7.11-rc.*:0.7.11~rc*-*) ;;
+  *) fail "unsupported Router UI release identity: $APP_VERSION / $PKG_VERSION" ;;
+esac
 case "$RELEASE_CHANNEL" in candidate|stable) ;; *) fail "unsupported release channel: $RELEASE_CHANNEL" ;; esac
 printf '%s' "$SOURCE_COMMIT" | grep -Eq '^[0-9a-f]{40}$' ||
   fail "SOURCE_COMMIT must be an exact commit"
@@ -72,7 +75,11 @@ jq --arg target "$APP_VERSION" --arg package "$PKG_VERSION" \
   "$ROOT_DIR/release/transition-matrix.json" > \
   "$RELEASE_DIR/historical-rescue-support-matrix.json"
 cp "$ROOT_DIR/docs/historical-rescue-support-matrix.md" "$RELEASE_DIR/historical-rescue-support-matrix.md"
-cp "$ROOT_DIR/docs/ordinary-user-ipk-installation.md" "$RELEASE_DIR/INSTALLATION-RECOVERY.md"
+if [ "${APP_VERSION%%-rc.*}" = 0.7.12 ]; then
+  cp "$ROOT_DIR/luci-vpn-ui/RELEASE_NOTES.md" "$RELEASE_DIR/INSTALLATION-RECOVERY.md"
+else
+  cp "$ROOT_DIR/docs/ordinary-user-ipk-installation.md" "$RELEASE_DIR/INSTALLATION-RECOVERY.md"
+fi
 cp "$ROOT_DIR/luci-vpn-ui/RELEASE_NOTES.md" "$RELEASE_DIR/RELEASE-NOTES.md"
 
 for file in installed-manifest.json installed-manifest.json.sig; do
@@ -262,16 +269,30 @@ else
   IMAGES_JSON='[]'
 fi
 
-if [ "$RELEASE_CHANNEL" = candidate ] &&
-  [ "$APP_VERSION" != 0.7.11-rc.18 ] && [ "$APP_VERSION" != 0.7.11-rc.24 ]; then
-  PROTOCOL2_TRANSITIONS='[{"source_version":"0.7.11-rc.5","source_protocol":2,"mode":"package-v2-rc"},{"source_version":"0.7.11-rc.6","source_protocol":2,"mode":"package-v2-rc"},{"source_version":"0.7.11-rc.14","source_protocol":2,"mode":"package-v2-rc"},{"source_version":"0.7.11-rc.15","source_protocol":2,"mode":"package-v2-rc"}]'
+SUPPORTED_OPENWRT='{"min":"24.10.0","max":"24.10.99"}'
+SUPPORTED_TARGETS='["x86/64","mediatek/filogic"]'
+if [ "$APP_VERSION" = 0.7.12 ]; then
+  [ "$RELEASE_CHANNEL" = stable ] || fail "0.7.12 uses the stable manifest channel"
+  [ "$IMAGES_JSON" = '[]' ] || fail "0.7.12 is package-only"
+  SUPPORTED_OPENWRT='{"min":"24.10.5","max":"24.10.8"}'
+  TRANSITIONS_JSON='[{"source_version":"0.7.11","source_protocol":2,"mode":"package-v2"}]'
+elif [ "$APP_VERSION" = 0.7.12-rc.1 ] || [ "$APP_VERSION" = 0.7.12-rc.2 ]; then
+  [ "$RELEASE_CHANNEL" = candidate ] && [ "$IMAGES_JSON" = '[]' ] ||
+    fail "0.7.12 RC requires the package-only candidate channel"
+  SUPPORTED_OPENWRT='{"min":"24.10.5","max":"24.10.8"}'
+  TRANSITIONS_JSON='[{"source_version":"0.7.11","source_protocol":2,"mode":"package-v2"}]'
 else
-  PROTOCOL2_TRANSITIONS='[{"source_version":"0.7.11-rc.5","source_protocol":2,"mode":"package-v2-rc"},{"source_version":"0.7.11-rc.6","source_protocol":2,"mode":"package-v2-rc"},{"source_version":"0.7.11-rc.14","source_protocol":2,"mode":"package-v2-rc"},{"source_version":"0.7.11-rc.15","source_protocol":2,"mode":"package-v2-rc"},{"source_version":"0.7.11-rc.16","source_protocol":2,"mode":"package-v2-rc"},{"source_version":"0.7.11-rc.22","source_protocol":2,"mode":"package-v2-rc"}]'
+  if [ "$RELEASE_CHANNEL" = candidate ] &&
+    [ "$APP_VERSION" != 0.7.11-rc.18 ] && [ "$APP_VERSION" != 0.7.11-rc.24 ]; then
+    PROTOCOL2_TRANSITIONS='[{"source_version":"0.7.11-rc.5","source_protocol":2,"mode":"package-v2-rc"},{"source_version":"0.7.11-rc.6","source_protocol":2,"mode":"package-v2-rc"},{"source_version":"0.7.11-rc.14","source_protocol":2,"mode":"package-v2-rc"},{"source_version":"0.7.11-rc.15","source_protocol":2,"mode":"package-v2-rc"}]'
+  else
+    PROTOCOL2_TRANSITIONS='[{"source_version":"0.7.11-rc.5","source_protocol":2,"mode":"package-v2-rc"},{"source_version":"0.7.11-rc.6","source_protocol":2,"mode":"package-v2-rc"},{"source_version":"0.7.11-rc.14","source_protocol":2,"mode":"package-v2-rc"},{"source_version":"0.7.11-rc.15","source_protocol":2,"mode":"package-v2-rc"},{"source_version":"0.7.11-rc.16","source_protocol":2,"mode":"package-v2-rc"},{"source_version":"0.7.11-rc.22","source_protocol":2,"mode":"package-v2-rc"}]'
+  fi
+  TRANSITIONS_JSON="$(jq --argjson protocol2 "$PROTOCOL2_TRANSITIONS" '[.baselines[] | select(.published_release == true) |
+    {source_version:.version,source_protocol:1,
+     mode:(if .adapter == "none" then "rescue" else "compatibility-adapter" end)}] + $protocol2' \
+    "$ROOT_DIR/release/transition-matrix.json")"
 fi
-TRANSITIONS_JSON="$(jq --argjson protocol2 "$PROTOCOL2_TRANSITIONS" '[.baselines[] | select(.published_release == true) |
-  {source_version:.version,source_protocol:1,
-   mode:(if .adapter == "none" then "rescue" else "compatibility-adapter" end)}] + $protocol2' \
-  "$ROOT_DIR/release/transition-matrix.json")"
 
 MANIFEST="$RELEASE_DIR/router-release-manifest.json"
 jq -n \
@@ -297,6 +318,8 @@ jq -n \
   --argjson package_feed "$FEED_JSON" \
   --argjson installed_manifest "$INSTALLED_MANIFEST_JSON" \
   --argjson transitions "$TRANSITIONS_JSON" \
+  --argjson supported_openwrt "$SUPPORTED_OPENWRT" \
+  --argjson supported_targets "$SUPPORTED_TARGETS" \
   --argjson images "$IMAGES_JSON" \
   '{
     schema_version:2,
@@ -309,8 +332,8 @@ jq -n \
     source_dirty:$source_dirty,
     source_date_epoch:$source_date_epoch,
     generated_at:$generated_at,
-    supported_openwrt:{min:"24.10.0",max:"24.10.99"},
-    supported_targets:["x86/64","mediatek/filogic"],
+    supported_openwrt:$supported_openwrt,
+    supported_targets:$supported_targets,
     minimum_updater_protocol:2,
     transitions:$transitions,
     signing_key_id:$signing_key_id,
@@ -336,6 +359,22 @@ jq -n \
   }' | jq -S . > "$MANIFEST"
 "$USIGN_BIN" -S -m "$MANIFEST" -s "$SIGNING_KEY" \
   -x "$RELEASE_DIR/router-release-manifest.json.sig"
+
+if [ "$APP_VERSION" = 0.7.12 ]; then
+  need python3
+  xray_inputs="${ROUTER_UI_XRAY_INPUT_DIR:-$STAGE/xray-inputs}"
+  if [ -n "${ROUTER_UI_XRAY_INPUT_DIR:-}" ]; then
+    set --
+  else
+    set -- --fetch-missing
+  fi
+  python3 "$ROOT_DIR/scripts/build-xray-dependency.py" "$xray_inputs" "$STAGE/xray" \
+    "$RELEASE_DIR" "$RELEASE_PUBLIC_KEY" "$SIGNING_KEY" --usign "$USIGN_BIN" "$@" ||
+    fail "could not stage the signed Xray dependency set"
+  cp "$STAGE/xray/"* "$RELEASE_DIR/"
+  "$ROOT_DIR/scripts/render-xray-dependency-installer.sh" > "$RELEASE_DIR/apply-xray-dependency.sh"
+  chmod 755 "$RELEASE_DIR/apply-xray-dependency.sh"
+fi
 
 POINTER="$RELEASE_DIR/$RELEASE_CHANNEL-channel.json"
 jq -n \

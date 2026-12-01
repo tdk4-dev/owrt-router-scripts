@@ -46,19 +46,32 @@ EXPECTED_SOURCE_SHA="$SOURCE_SHA" EXPECTED_SOURCE_TREE="$SOURCE_TREE" \
 
 ## Canonical preparation after custody is verified
 
-- The active `validate-router-ui-candidate.yml` is a manual, parameterized
-  package-only preparation path. Supply the exact source SHA and expected
-  app/package/channel tuple, explicit custody confirmation and private-record
-  SHA-256. Keep workflow-definition SHA/run identity distinct from product
-  source SHA/tree. Preparation is not VM or hardware qualification.
-- Build the three packages from two independent clean checkouts with the same
-  pinned production inputs. Retain source/tree/epoch, toolchain/feed inputs,
-  commands and outputs. Require byte equality of all IPKs and unsigned feed
-  files; retain one canonical set. Do not rebuild it during qualification.
-- Use the protected production signing path. Derive the private and public
-  fingerprints and require the expected active identity; an environment
-  selector or filename alone is insufficient. Remove ephemeral signing
-  material before reporting success.
+- Run `validate-router-ui-candidate.yml` from the exact reviewed commit on
+  protected `main`. Its two independent builds use the public trust registry
+  and retain identical package and feed bytes. This workflow has no signing
+  environment or signing secret. Record the immutable unsigned artifact ID
+  and ZIP SHA-256 independently.
+- Dispatch `sign-router-ui-release.yml` at that same protected `main` SHA.
+  Supply the exact source/app/package/channel tuple, unsigned ID/digest, and
+  the custody confirmation and private-record digest. The preapproval job
+  binds the inputs to the successful unsigned run and verifies the archive,
+  internal package contents and build attestations. The approved job repeats
+  those checks before making the signing key available to trusted code.
+- Configure `router-ui-production-signing` with selected deployment branches
+  restricted to the exact `main` branch, no tags, independent required
+  reviewers, prevent self-review, and administrator bypass disabled. Keep the
+  key in this environment only. Protect main against direct or force pushes
+  and deletion. Require independent approved PRs and exact-head checks,
+  including owner review of workflow, signer, and trust-registry changes.
+  These settings are owner-managed and must be verified before dispatch.
+- Compare the derived signing fingerprint with the active public trust
+  registry and require temporary key cleanup. Before first use of the new
+  path, audit past deployments of this environment. Record the workflow
+  ref/SHA and main ancestry at approval, source/tree and input artifact
+  ID/digest, requested actor and reviewing principal, any bypass status, and
+  the signed output checksums. Investigate prior non-main or unreviewed
+  deployments against custody and signing records. Escalate unexplained
+  signing or evidence of key exposure to the owner for a rotation decision.
 - Sign and verify the retained feed, installed/release manifests, channel
   pointer and checksums. Verify every filename, size and SHA-256, and test
   rejection of test/development signing identities. Require exactly three

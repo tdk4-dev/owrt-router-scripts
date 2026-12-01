@@ -22,8 +22,9 @@ for (const contract of [
 	'adopted selectors no longer identify the unique managed arrays',
 	'expected exactly one proxy VLESS outbound',
 	'single-server-reality-tcp-v1',
-	'proxy VLESS outbound is outside the supported single-server Reality TCP layout',
-	'expected exactly one isolated current endpoint bypass',
+	'proxy VLESS outbound is outside the supported single-server transport layout',
+	'owner-declared premier-router-endpoint bypass',
+	'invalid or ambiguous owner-declared Premier endpoint bypass',
 	'non-managed Xray JSON semantics changed',
 	'non_managed_semantics_unchanged: true'
 ]) assert.ok(overlay.includes(contract), `missing adopted-overlay contract: ${contract}`);

@@ -17,7 +17,7 @@ AUTO_CONFIG="${VPN_UI_AUTO_CONFIG:-${ROOT_PREFIX}/etc/xray/vpn-ui-auto.conf}"
 AUTO_POOL_FILE="${VPN_UI_AUTO_POOL_FILE:-${ROOT_PREFIX}/etc/xray/vpn-ui-auto-pool.txt}"
 RUNTIME_DIR="${ROOT_PREFIX}/var/run/premier-router-vpn-ui"
 AUTO_STATE="${VPN_UI_AUTO_STATE:-$RUNTIME_DIR/auto-state}"
-PING_DIR="${VPN_UI_PING_DIR:-$RUNTIME_DIR/pings}"
+PING_DIR="${VPN_UI_PING_DIR:-$RUNTIME_DIR/https-latency}"
 RUNTIME_WORK="${TMPDIR:-/tmp}"
 VERSION_FILE="${VPN_UI_VERSION_FILE:-${ROOT_PREFIX}/usr/share/vpn-ui/version}"
 METADATA_CONFIG="${VPN_UI_METADATA_CONFIG:-premier_router}"
@@ -27,8 +27,8 @@ NFT_FAMILY="inet"
 NFT_TABLE="xray_transparent"
 NFT_DEVICE_BYPASS_SET="vpn_ui_device_bypass4"
 DEFAULT_XRAY_DATADIR="/usr/share/xray"
-XRAY_ACCESS_LOG="/tmp/xray-access.log"
-XRAY_ERROR_LOG="/tmp/xray-error.log"
+XRAY_ACCESS_LOG="$RUNTIME_DIR/xray-access.log"
+XRAY_ERROR_LOG="$RUNTIME_DIR/xray-error.log"
 XRAY_ACCESS_LOG_MAX_BYTES=1048576
 XRAY_ACCESS_LOG_KEEP_BYTES=262144
 XRAY_ERROR_LOG_MAX_BYTES=262144
@@ -56,7 +56,7 @@ OWNERSHIP_DOMAIN_INDEX=""
 OWNERSHIP_IP_INDEX=""
 UPDATE_MUTATIONS_ALLOWED=true
 UPDATE_MUTATION_BLOCK_REASON=""
-OVERLAY_LOCK_TOKEN=""
+OVERLAY_LOCK_HELD=false
 OVERLAY_TRANSACTION=""
 OVERLAY_OPERATION=""
 OVERLAY_CONFIG_PATH=""
@@ -338,29 +338,32 @@ valid_port() {
 }
 
 url_decode() {
-  local value
-  value="$(printf '%s' "$1" | sed 's/+/ /g; s/%/\\x/g')"
-  printf '%b' "$value"
+  printf '%s' "$1" | LC_ALL=C awk '
+    BEGIN { hex = "0123456789abcdef" }
+    NR > 1 { exit 1 }
+    {
+      for (i = 1; i <= length($0); i++) {
+        c = substr($0, i, 1)
+        if (c == "%") {
+          if (i + 2 > length($0)) exit 1
+          a = index(hex, tolower(substr($0, i + 1, 1)))
+          b = index(hex, tolower(substr($0, i + 2, 1)))
+          if (!a || !b) exit 1
+          n = (a - 1) * 16 + b - 1
+          if (n < 32 || n == 127) exit 1
+          c = sprintf("%c", n)
+          i += 2
+        }
+        if (c ~ /[[:cntrl:]]/) exit 1
+        printf "%s", c
+      }
+    }'
 }
 
 trim_input() {
   printf '%s' "$1" |
     tr -d '\r\n' |
     sed -e 's/&amp;/\&/g' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'\'']//' -e 's/["'\'']$//'
-}
-
-qs_value() {
-  local query="$1"
-  local key="$2"
-  local pair name value
-
-  printf '%s' "$query" | tr '&' '\n' | while IFS= read -r pair || [ -n "$pair" ]; do
-    name="${pair%%=*}"
-    value="${pair#*=}"
-    [ "$name" = "$key" ] || continue
-    url_decode "$value"
-    exit 0
-  done
 }
 
 detect_xray_paths() {
@@ -374,6 +377,9 @@ detect_xray_paths() {
 
   if [ -z "$XRAY_BIN" ] && [ -n "${VPN_UI_XRAY_BIN:-}" ]; then
     XRAY_BIN="$VPN_UI_XRAY_BIN"
+  fi
+  if [ -z "$XRAY_BIN" ] && [ "$XRAY_SERVICE" = xray ] && [ -x "${ROOT_PREFIX}/usr/bin/xray" ]; then
+    XRAY_BIN="${ROOT_PREFIX}/usr/bin/xray"
   fi
   if [ -z "$XRAY_BIN" ] && [ -x "${ROOT_PREFIX}/usr/local/bin/xray-latest" ]; then
     XRAY_BIN="${ROOT_PREFIX}/usr/local/bin/xray-latest"
@@ -501,6 +507,72 @@ update_mutation_status() {
 
 require_update_committed_for_mutation() {
   update_mutation_status || die_json "$UPDATE_MUTATION_BLOCK_REASON"
+}
+
+mutation_lock_acquire() {
+  local guard="${VPN_UI_UPDATE_LOCK:-$UPDATE_PERSIST_ROOT/update.lock}.guard"
+  [ ! -L "$UPDATE_PERSIST_ROOT" ] &&
+    (umask 077; mkdir -p "$UPDATE_PERSIST_ROOT") ||
+    die_json "could not initialize Router UI maintenance lock"
+  [ ! -L "$guard" ] && { [ ! -e "$guard" ] || [ -f "$guard" ]; } ||
+    die_json "unsafe Router UI maintenance lock"
+  exec 7>>"$guard"
+  flock -n 7 || die_json "another Router UI update or VPN operation is running"
+  require_update_committed_for_mutation
+}
+
+clear_restart_guard() {
+  if nft list table inet premier_xray_restart >/dev/null 2>&1; then
+    nft delete table inet premier_xray_restart || return 1
+  fi
+}
+
+upgrade_generated_proxy_policy() {
+  local actual selected
+  [ "$XRAY_CONFIG" = "$NATIVE_XRAY_CONFIG" ] && [ ! -e "$OWNERSHIP_STATE" ] || return 0
+  actual="$(host_path "$NATIVE_XRAY_CONFIG")" || return 1
+  [ -f "$actual" ] && [ ! -L "$actual" ] || return 0
+  # Only migrate the known native generator. An adopted or custom config
+  # continues to be managed at its existing ownership boundary.
+  [ "$(json_value "$actual" '@.inbounds[0].tag' '.inbounds[0].tag')" = socks-in ] &&
+    [ "$(json_value "$actual" '@.inbounds[0].port' '.inbounds[0].port')" = 11808 ] &&
+    [ "$(json_value "$actual" '@.inbounds[0].settings.auth' '.inbounds[0].settings.auth')" = noauth ] &&
+    [ "$(json_value "$actual" '@.inbounds[1].tag' '.inbounds[1].tag')" = http-in ] &&
+    [ "$(json_value "$actual" '@.inbounds[1].port' '.inbounds[1].port')" = 11809 ] &&
+    [ "$(json_value "$actual" '@.inbounds[2].tag' '.inbounds[2].tag')" = transparent-in ] &&
+    [ "$(json_value "$actual" '@.outbounds[0].tag' '.outbounds[0].tag')" = proxy ] || return 0
+  if [ "$(json_value "$actual" '@.inbounds[0].listen' '.inbounds[0].listen')" = 127.0.0.1 ] &&
+    [ "$(json_value "$actual" '@.inbounds[1].listen' '.inbounds[1].listen')" = 127.0.0.1 ] &&
+    [ "$(json_value "$actual" '@.routing.rules[0].outboundTag' '.routing.rules[0].outboundTag')" = block ]; then
+    return 0
+  fi
+  selected="$(cat "$SELECTED_FILE" 2>/dev/null || true)"
+  valid_config_id "$selected" || return 1
+  render_and_apply "$selected" "$DOMAINS_FILE" "$IPS_FILE" 0
+}
+
+reconcile_install_guard() {
+  local lib="${ROOT_PREFIX}/usr/libexec/premier-router/maintenance-guard.sh"
+  [ -r "$lib" ] || return 0
+  . "$lib"
+  detect_xray_paths
+  # The published updater verifies its original cron preimage. Migrate
+  # scheduled output only after its update journal reaches a terminal state.
+  if grep -Eq '/tmp/vpn-ui-auto(-update)?[.]log' "${ROOT_PREFIX}/etc/crontabs/root" 2>/dev/null; then
+    "${ROOT_PREFIX}/usr/sbin/vpn-ui-update" configure-cron || return 1
+  fi
+  upgrade_generated_proxy_policy || return 1
+  vpn_guard_active install || return 0
+  service_running "$XRAY_SERVICE" && transparent_running || return 1
+  vpn_guard_clear install
+}
+
+clear_verified_maintenance_guards() {
+  local lib="${ROOT_PREFIX}/usr/libexec/premier-router/maintenance-guard.sh"
+  [ -r "$lib" ] || return 0
+  . "$lib"
+  vpn_guard_clear dependency && vpn_guard_clear rollback && vpn_guard_clear install || return 1
+  rm -f "${ROOT_PREFIX}/etc/premier-router/xray-dependency-state"
 }
 
 discover_active_xray_config() {
@@ -659,33 +731,6 @@ json_string_value() {
   sed -n 's/^[[:space:]]*"'"$key"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$file" |
     sed -n '1p' |
     sed 's/\\\\/\\/g; s/\\"/"/g'
-}
-
-json_vnext_string_value() {
-  local key="$1"
-  local file="$2"
-  awk -v key="$key" '
-    /"vnext"[[:space:]]*:/ { seen=1 }
-    seen && $0 ~ "\"" key "\"" {
-      print
-      exit
-    }
-  ' "$file" |
-    sed -n 's/^[[:space:]]*"'"$key"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' |
-    sed 's/\\\\/\\/g; s/\\"/"/g'
-}
-
-json_vnext_number_value() {
-  local key="$1"
-  local file="$2"
-  awk -v key="$key" '
-    /"vnext"[[:space:]]*:/ { seen=1 }
-    seen && $0 ~ "\"" key "\"" {
-      gsub(/[^0-9]/, "", $0)
-      print
-      exit
-    }
-  ' "$file"
 }
 
 detect_vps_ip_from_transparent() {
@@ -1125,11 +1170,10 @@ overlay_lock_live() {
 }
 
 overlay_lock_release() {
-  [ -n "${OVERLAY_LOCK_TOKEN:-}" ] || return 0
-  [ "$(overlay_lock_owner_field token)" = "$OVERLAY_LOCK_TOKEN" ] || return 1
-  rm -f "$OWNERSHIP_LOCK_DIR/owner"
-  rmdir "$OWNERSHIP_LOCK_DIR"
-  OVERLAY_LOCK_TOKEN=""
+  [ "$OVERLAY_LOCK_HELD" = true ] || return 0
+  flock -u 8 || return 1
+  exec 8>&-
+  OVERLAY_LOCK_HELD=false
 }
 
 overlay_lock_age() {
@@ -1149,7 +1193,7 @@ overlay_process_cleanup() {
     esac
     OVERLAY_CANDIDATE=""
   fi
-  if [ -n "${OVERLAY_LOCK_TOKEN:-}" ]; then
+  if [ "$OVERLAY_LOCK_HELD" = true ]; then
     overlay_cleanup_transactions 2>/dev/null || true
     overlay_lock_release || true
   fi
@@ -1161,44 +1205,40 @@ overlay_process_cleanup() {
 }
 
 overlay_lock_acquire() {
-  local token start owner_tmp age
-  [ ! -L "$OWNERSHIP_TXN_ROOT" ] || return 1
-  mkdir -p "$OWNERSHIP_TXN_ROOT" || return 1
-  chmod 700 "$OWNERSHIP_TXN_ROOT" || return 1
-  if ! mkdir "$OWNERSHIP_LOCK_DIR" 2>/dev/null; then
-    [ -d "$OWNERSHIP_LOCK_DIR" ] && [ ! -L "$OWNERSHIP_LOCK_DIR" ] &&
-      [ ! -L "$OWNERSHIP_LOCK_DIR/owner" ] || return 1
-    if [ ! -f "$OWNERSHIP_LOCK_DIR/owner" ]; then
-      age="$(overlay_lock_age)" || return 1
-      [ "$age" -ge 30 ] || return 1
-    fi
-    overlay_lock_live && return 1
-    rm -f "$OWNERSHIP_LOCK_DIR/owner"
-    rmdir "$OWNERSHIP_LOCK_DIR" 2>/dev/null || return 1
-    mkdir "$OWNERSHIP_LOCK_DIR" || return 1
-  fi
-  chmod 700 "$OWNERSHIP_LOCK_DIR" || return 1
-  start="$(overlay_process_start_id $$)"
-  [ -n "$start" ] || { rmdir "$OWNERSHIP_LOCK_DIR"; return 1; }
-  token="$(printf '%s:%s:%s' "$(date -u '+%Y%m%dT%H%M%SZ')" $$ "$start" |
-    sha256sum | awk '{print $1}')"
-  owner_tmp="$OWNERSHIP_LOCK_DIR/.owner.$$"
-  if ! {
-    printf 'token=%s\n' "$token"
-    printf 'pid=%s\n' $$
-    printf 'boot_id=%s\n' "$(overlay_boot_id)"
-    printf 'start_id=%s\n' "$start"
-  } > "$owner_tmp" || ! chmod 600 "$owner_tmp" ||
-    ! mv "$owner_tmp" "$OWNERSHIP_LOCK_DIR/owner"; then
-    rm -f "$owner_tmp"
-    rmdir "$OWNERSHIP_LOCK_DIR" 2>/dev/null || true
+  local guard="$OWNERSHIP_TXN_ROOT/lock.guard"
+  [ "$OVERLAY_LOCK_HELD" = false ] && [ ! -L "$OWNERSHIP_TXN_ROOT" ] || return 1
+  (umask 077; mkdir -p "$OWNERSHIP_TXN_ROOT") &&
+    chmod 700 "$OWNERSHIP_TXN_ROOT" || return 1
+  [ ! -L "$guard" ] && { [ ! -e "$guard" ] || [ -f "$guard" ]; } || return 1
+  exec 8>>"$guard"
+  if ! flock -n 8; then
+    exec 8>&-
     return 1
   fi
-  OVERLAY_LOCK_TOKEN="$token"
+  OVERLAY_LOCK_HELD=true
+  # A pre-upgrade worker can still own the old marker. Look at it only while
+  # holding the stable inode, and never unlink the inode during recovery.
+  if [ -e "$OWNERSHIP_LOCK_DIR" ] || [ -L "$OWNERSHIP_LOCK_DIR" ]; then
+    if ! overlay_remove_stale_legacy_lock; then
+      overlay_lock_release
+      return 1
+    fi
+  fi
   if [ "${PREMIER_ROUTER_HOST_TEST:-0}" = 1 ] &&
     printf '%s' "${VPN_UI_TEST_ADOPT_HOLD_AFTER_LOCK:-}" | grep -Eq '^[1-9][0-9]*$'; then
     sleep "$VPN_UI_TEST_ADOPT_HOLD_AFTER_LOCK"
   fi
+}
+
+overlay_remove_stale_legacy_lock() {
+  [ -d "$OWNERSHIP_LOCK_DIR" ] && [ ! -L "$OWNERSHIP_LOCK_DIR" ] &&
+    [ ! -L "$OWNERSHIP_LOCK_DIR/owner" ] || return 1
+  if [ ! -f "$OWNERSHIP_LOCK_DIR/owner" ]; then
+    [ "$(overlay_lock_age)" -ge 30 ] || return 1
+  fi
+  overlay_lock_live && return 1
+  rm -f "$OWNERSHIP_LOCK_DIR/owner" &&
+    rmdir "$OWNERSHIP_LOCK_DIR" 2>/dev/null
 }
 
 overlay_journal_write() {
@@ -1328,7 +1368,7 @@ cmd_adoption_preview() {
   }
   adopted_xray_test "$(host_path "$ADOPTION_PATH")" || {
     cleanup_adoption_metadata
-    die_json "Xray validation failed during read-only adoption preview: $(one_line "$(cat "$RUNTIME_WORK/adopted-xray-test.$$" 2>/dev/null)")"
+    die_json "Xray validation failed during read-only adoption preview"
   }
   printf '{"ok":true,"adoption":{"status":"preview","path":'
   json_string "$ADOPTION_PATH"
@@ -1466,6 +1506,11 @@ write_profile_file() {
     printf 'P_SNI=%s\n' "$(shell_quote "$P_SNI")"
     printf 'P_FINGERPRINT=%s\n' "$(shell_quote "$P_FINGERPRINT")"
     printf 'P_SPIDERX=%s\n' "$(shell_quote "$P_SPIDERX")"
+    printf 'P_PATH=%s\n' "$(shell_quote "$P_PATH")"
+    printf 'P_HTTP_HOST=%s\n' "$(shell_quote "$P_HTTP_HOST")"
+    printf 'P_XHTTP_MODE=%s\n' "$(shell_quote "$P_XHTTP_MODE")"
+    printf 'P_ALPN=%s\n' "$(shell_quote "$P_ALPN")"
+    printf 'P_CERT_PIN=%s\n' "$(shell_quote "$P_CERT_PIN")"
     printf 'P_SOURCE_ID=%s\n' "$(shell_quote "$P_SOURCE_ID")"
   } > "$tmp" || return 1
   chmod 600 "$tmp" || return 1
@@ -1488,6 +1533,11 @@ reset_profile_vars() {
   P_SNI=""
   P_FINGERPRINT="firefox"
   P_SPIDERX="/"
+  P_PATH=""
+  P_HTTP_HOST=""
+  P_XHTTP_MODE=""
+  P_ALPN=""
+  P_CERT_PIN=""
   P_SOURCE_ID=""
 }
 
@@ -1521,124 +1571,206 @@ load_profile_id() {
   load_profile_file "$file"
 }
 
+parse_vless_query() {
+  local query="$1" pair key value seen=" " ignored=""
+
+  while [ -n "$query" ]; do
+    pair="${query%%&*}"
+    if [ "$pair" = "$query" ]; then query=""; else query="${query#*&}"; fi
+    [ -n "$pair" ] || continue
+    key="${pair%%=*}"
+    case "$key" in
+      ''|*[!A-Za-z0-9_]*) die_json "invalid VLESS query parameter" ;;
+    esac
+    case "$seen" in *" $key "*) die_json "duplicate VLESS query parameter" ;; esac
+    seen="$seen$key "
+    value="$(url_decode "${pair#*=}")" || die_json "invalid VLESS query encoding"
+
+    case "$key" in
+      pbk) P_PUBLIC_KEY="$value" ;;
+      sid) P_SHORT_ID="$value" ;;
+      sni) P_SNI="$value" ;;
+      fp) P_FINGERPRINT="$value" ;;
+      spx) P_SPIDERX="$value" ;;
+      flow) P_FLOW="$value" ;;
+      type) P_NETWORK="$value" ;;
+      security) P_SECURITY="$value" ;;
+      path) P_PATH="$value" ;;
+      host) P_HTTP_HOST="$value" ;;
+      mode) P_XHTTP_MODE="$value" ;;
+      alpn) P_ALPN="$value" ;;
+      pcs) P_CERT_PIN="$value" ;;
+      encryption) [ "$value" = none ] || die_json "unsupported VLESS encryption" ;;
+      headerType) [ "$value" = none ] || die_json "unsupported VLESS header type" ;;
+      allowInsecure|insecure)
+        case "$value" in 0|false) ;; *) die_json "insecure TLS is unsupported" ;; esac ;;
+      extra|fm|ech|vcn|pinnedPeerCertSha256|pinnedPeerCertificateChainSha256|pinnedPeerCertificatePublicKeySha256|verifyPeerCertByName|serverNameToVerify)
+        die_json "unsupported VLESS security or transport option" ;;
+      *) ignored=1 ;;
+    esac
+  done
+
+  # Historically imported TCP links can carry provider metadata.
+  case "$P_NETWORK:$ignored" in
+    tcp:*|raw:*|:*) ;;
+    *:1) die_json "unsupported VLESS query parameter" ;;
+  esac
+}
+
+xray_supports_certificate_pin() {
+  detect_xray_paths
+  "$XRAY_BIN" version 2>/dev/null | awk '
+    NR == 1 && $1 == "Xray" && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ {
+      split($2, v, ".")
+      ok = v[1] > 26 || (v[1] == 26 && (v[2] > 7 || (v[2] == 7 && v[3] >= 11)))
+    }
+    END { exit !ok }'
+}
+
+valid_profile_transport() {
+  case "$P_NETWORK:$P_SECURITY:$P_XHTTP_MODE" in
+    tcp:reality:|ws:tls:|xhttp:reality:stream-one|xhttp:tls:packet-up) ;;
+    *) return 1 ;;
+  esac
+  case "$P_NETWORK" in
+    tcp)
+      [ -z "$P_PATH$P_HTTP_HOST" ] || return 1
+      case "$P_FLOW" in ''|xtls-rprx-vision|xtls-rprx-vision-udp443) ;; *) return 1 ;; esac
+      ;;
+    *)
+      [ -z "$P_FLOW" ] || return 1
+      case "$P_PATH" in /*) ;; *) return 1 ;; esac
+      if [ -n "$P_HTTP_HOST" ]; then
+        valid_domain_name "$(printf '%s' "$P_HTTP_HOST" | tr 'A-Z' 'a-z')" || return 1
+      fi
+      ;;
+  esac
+  case "$P_SECURITY" in
+    reality)
+      [ -n "$P_PUBLIC_KEY" ] && [ -z "$P_ALPN$P_CERT_PIN" ] || return 1
+      printf '%s' "$P_SHORT_ID" | grep -Eq '^([A-Fa-f0-9]{2}){1,8}$' || return 1
+      ;;
+    tls)
+      [ -z "$P_PUBLIC_KEY$P_SHORT_ID" ] && [ "$P_SPIDERX" = / ] || return 1
+      case "$P_NETWORK:$P_ALPN" in
+        ws:|ws:http/1.1|xhttp:|xhttp:h2|xhttp:http/1.1|xhttp:h2,http/1.1|xhttp:http/1.1,h2) ;;
+        *) return 1 ;;
+      esac
+      if [ -n "$P_CERT_PIN" ]; then
+        printf '%s' "$P_CERT_PIN" | grep -Eq '^[A-Fa-f0-9]{64}(,[A-Fa-f0-9]{64})*$' || return 1
+      fi
+      ;;
+  esac
+  return 0
+}
+
+require_supported_profile() {
+  valid_profile_transport || die_json "unsupported VLESS transport or security parameters"
+  if [ -n "$P_CERT_PIN" ]; then
+    xray_supports_certificate_pin ||
+      die_json "TLS certificate pins require Xray 26.7.11 or newer"
+  fi
+}
+
 parse_vless_url() {
-  local url="$1"
-  local nofrag body rest hostport query fragment parsed after_bracket
+  local url="$1" nofrag rest hostport query="" fragment=""
 
   reset_profile_vars
   url="$(trim_input "$url")"
   case "$url" in
-    vless://*) ;;
-    vless%3A*|vless%3a*) url="$(url_decode "$url")" ;;
+    vless%3A*|vless%3a*) url="$(url_decode "$url")" || die_json "invalid VLESS link encoding" ;;
   esac
-  P_URL="$url"
-
   case "$url" in
     vless://*) ;;
     *) die_json "VLESS link must start with vless://" ;;
   esac
+  [ "${#url}" -le 8192 ] || die_json "VLESS link is too long"
+  P_URL="$url"
 
   nofrag="${url%%#*}"
-  fragment=""
-  case "$url" in
-    *#*) fragment="${url#*#}" ;;
+  case "$url" in *#*) fragment="${url#*#}" ;; esac
+  rest="${nofrag#vless://}"
+  case "$rest" in
+    *@*) P_UUID="${rest%%@*}"; rest="${rest#*@}" ;;
+    *) die_json "VLESS link is missing endpoint" ;;
   esac
-
-  body="${nofrag#vless://}"
-  P_UUID="${body%%@*}"
-  rest="${body#*@}"
-  [ "$rest" != "$body" ] || die_json "VLESS link is missing endpoint"
 
   hostport="${rest%%\?*}"
-  hostport="${hostport%%/*}"
-  query=""
-  case "$rest" in
-    *\?*) query="${rest#*\?}" ;;
-  esac
-
+  hostport="${hostport%/}"
+  case "$rest" in *\?*) query="${rest#*\?}" ;; esac
   case "$hostport" in
-    \[*\]*)
-      P_HOST="${hostport#\[}"
-      P_HOST="${P_HOST%%\]*}"
-      after_bracket="${hostport#*\]}"
-      case "$after_bracket" in
-        :*) P_PORT="${after_bracket#:}" ;;
-      esac
-      ;;
-    *:*)
-      P_HOST="${hostport%:*}"
-      parsed="${hostport##*:}"
-      [ "$parsed" != "$hostport" ] && P_PORT="$parsed"
-      ;;
-    *)
-      P_HOST="$hostport"
-      P_PORT="443"
-      ;;
+    \[*|*:*:*) die_json "VLESS endpoint requires IPv4 or a DNS name" ;;
+    *:*) P_HOST="${hostport%:*}"; P_PORT="${hostport##*:}" ;;
+    *) P_HOST="$hostport"; P_PORT=443 ;;
   esac
 
-  P_PUBLIC_KEY="$(qs_value "$query" pbk)"
-  P_SHORT_ID="$(qs_value "$query" sid)"
-  P_SNI="$(qs_value "$query" sni)"
-  P_FINGERPRINT="$(qs_value "$query" fp)"
-  P_SPIDERX="$(qs_value "$query" spx)"
-  P_FLOW="$(qs_value "$query" flow)"
-  P_NETWORK="$(qs_value "$query" type)"
-  P_SECURITY="$(qs_value "$query" security)"
-
-  P_UUID="$(url_decode "$P_UUID")"
-  P_HOST="$(url_decode "$P_HOST")"
-  [ -n "$P_NAME" ] || P_NAME="$(url_decode "$fragment")"
+  P_UUID="$(url_decode "$P_UUID")" || die_json "invalid VLESS identifier encoding"
+  P_HOST="$(url_decode "$P_HOST")" || die_json "invalid VLESS endpoint encoding"
+  P_NAME="$(url_decode "$fragment")" || die_json "invalid VLESS name encoding"
   [ -n "$P_NAME" ] || P_NAME="$P_HOST:$P_PORT"
-  [ -n "$P_NETWORK" ] || P_NETWORK="tcp"
-  [ -n "$P_SECURITY" ] || P_SECURITY="reality"
-  [ -n "$P_FINGERPRINT" ] || P_FINGERPRINT="firefox"
-  [ -n "$P_SPIDERX" ] || P_SPIDERX="/"
+  P_FINGERPRINT=""
+  parse_vless_query "$query"
+
+  case "$P_NETWORK" in ''|raw) P_NETWORK=tcp ;; esac
+  [ -n "$P_SECURITY" ] || P_SECURITY=reality
   [ -n "$P_SNI" ] || P_SNI="$P_HOST"
+  if [ -z "$P_FINGERPRINT" ]; then
+    if [ "$P_SECURITY" = tls ]; then P_FINGERPRINT=chrome; else P_FINGERPRINT=firefox; fi
+  fi
+  [ -n "$P_SPIDERX" ] || P_SPIDERX=/
+  case "$P_NETWORK" in ws|xhttp) [ -n "$P_PATH" ] || P_PATH=/ ;; esac
+  if [ "$P_NETWORK" = xhttp ] && [ -z "$P_XHTTP_MODE" ]; then
+    if [ "$P_SECURITY" = reality ]; then P_XHTTP_MODE=stream-one; else P_XHTTP_MODE=packet-up; fi
+  fi
 
   [ -n "$P_UUID" ] || die_json "VLESS UUID is missing"
-  [ -n "$P_HOST" ] || die_json "VLESS endpoint host is missing"
+  valid_domain_name "$(printf '%s' "$P_HOST" | tr 'A-Z' 'a-z')" ||
+    die_json "VLESS endpoint host is invalid"
+  valid_domain_name "$(printf '%s' "$P_SNI" | tr 'A-Z' 'a-z')" ||
+    die_json "VLESS server name is invalid"
+  P_PORT="$(printf '%s' "$P_PORT" | sed 's/^0*//')"
   valid_port "$P_PORT" || die_json "VLESS endpoint port is invalid"
-  [ "$P_NETWORK" = "tcp" ] || die_json "only VLESS Reality TCP links are supported by this router renderer"
-  [ "$P_SECURITY" = "reality" ] || die_json "only VLESS Reality links are supported by this router renderer"
-  [ -n "$P_PUBLIC_KEY" ] || die_json "VLESS Reality public key is missing"
-  [ -n "$P_SHORT_ID" ] || die_json "VLESS Reality short id is missing"
+  require_supported_profile
+  validate_vless_outbound || die_json "Xray rejected the VLESS profile parameters"
 
   P_VPS_IP="$(resolve_vps_ip "$P_HOST")"
-  is_ipv4 "$P_VPS_IP" || die_json "could not resolve endpoint IPv4 for $P_HOST"
+  is_ipv4 "$P_VPS_IP" || die_json "could not resolve VLESS endpoint IPv4"
   P_ID="$(profile_id_from_url "$url")"
 }
 
 import_current_profile() {
+  local config profile_file field value
+
   reset_profile_vars
-  P_URL=""
-  P_HOST="$(json_vnext_string_value address "$XRAY_CONFIG")"
-  P_PORT="$(json_vnext_number_value port "$XRAY_CONFIG")"
-  P_UUID="$(json_string_value id "$XRAY_CONFIG")"
-  P_PUBLIC_KEY="$(json_string_value publicKey "$XRAY_CONFIG")"
-  P_SHORT_ID="$(json_string_value shortId "$XRAY_CONFIG")"
-  P_SNI="$(json_string_value serverName "$XRAY_CONFIG")"
-  P_FINGERPRINT="$(json_string_value fingerprint "$XRAY_CONFIG")"
-  P_SPIDERX="$(json_string_value spiderX "$XRAY_CONFIG")"
-  P_NETWORK="tcp"
-  P_SECURITY="reality"
-  P_FLOW="$(json_string_value flow "$XRAY_CONFIG")"
+  config="$(host_path "$XRAY_CONFIG")" || die_json "invalid current Xray configuration path"
+  profile_file="$(mktemp "$RUNTIME_WORK/vless-import.XXXXXX")" ||
+    die_json "could not prepare VLESS profile import"
+  if ! overlay_exec read-profile "$config" > "$profile_file" 2>/dev/null; then
+    rm -f "$profile_file"
+    die_json "could not import the current Xray VLESS outbound"
+  fi
+  for field in HOST PORT UUID NETWORK SECURITY FLOW PUBLIC_KEY SHORT_ID SNI FINGERPRINT SPIDERX PATH HTTP_HOST XHTTP_MODE ALPN CERT_PIN; do
+    value="$(json_value "$profile_file" "@.$field" ".$field")"
+    IFS= read -r "P_$field" <<EOF
+$value
+EOF
+  done
+  rm -f "$profile_file"
+  [ -n "$P_FINGERPRINT" ] || P_FINGERPRINT=firefox
+  [ -n "$P_SPIDERX" ] || P_SPIDERX=/
+  [ -n "$P_SNI" ] || P_SNI="$P_HOST"
+  [ -n "$P_HOST" ] && [ -n "$P_UUID" ] && valid_port "$P_PORT" ||
+    die_json "could not import current VLESS endpoint or identity"
+  require_supported_profile
+
   P_VPS_IP="$(detect_vps_ip_from_transparent)"
   [ -n "$P_VPS_IP" ] || P_VPS_IP="$(resolve_vps_ip "$P_HOST")"
-  [ -n "$P_FINGERPRINT" ] || P_FINGERPRINT="firefox"
-  [ -n "$P_SPIDERX" ] || P_SPIDERX="/"
-  [ -n "$P_SNI" ] || P_SNI="$P_HOST"
-
-  [ -n "$P_HOST" ] || die_json "could not import current Xray endpoint"
-  valid_port "$P_PORT" || die_json "could not import current Xray port"
-  [ -n "$P_UUID" ] || die_json "could not import current VLESS UUID"
-  [ -n "$P_PUBLIC_KEY" ] || die_json "could not import current Reality public key"
-  [ -n "$P_SHORT_ID" ] || die_json "could not import current Reality short id"
   is_ipv4 "$P_VPS_IP" || die_json "could not import current endpoint bypass IP"
 
   P_NAME="Current $P_HOST:$P_PORT"
   P_ID="$(profile_id_from_current)"
-  write_profile_file
-  printf '%s\n' "$P_ID" > "$SELECTED_FILE"
+  write_profile_file || die_json "could not save current VLESS profile"
+  printf '%s\n' "$P_ID" > "$SELECTED_FILE" || die_json "could not save selected VLESS profile"
 }
 
 init_route_files() {
@@ -1713,7 +1845,7 @@ init_state() {
 
   first="$(find "$PROFILE_DIR" -type f -name '*.conf' 2>/dev/null | sed -n '1p')"
   if [ -z "$first" ]; then
-    [ -s "$XRAY_CONFIG" ] && import_current_profile
+    [ -s "$(host_path "$XRAY_CONFIG")" ] && import_current_profile
   elif [ ! -s "$SELECTED_FILE" ]; then
     basename "$first" .conf > "$SELECTED_FILE"
   fi
@@ -1812,11 +1944,28 @@ subscription_id_from_url() {
 }
 
 subscription_name_from_url() {
-  local value="$1"
-  value="${value#*://}"
-  value="${value%%/*}"
-  value="${value%%\?*}"
-  printf '%s' "$value"
+  local authority host rest port
+  case "$1" in https://*) authority="${1#https://}" ;; *) return 1 ;; esac
+  authority="${authority%%[/?#]*}"
+  authority="${authority##*@}"
+  case "$authority" in
+    '['*']'*)
+      host="${authority%%]*}]"
+      rest="${authority#"$host"}"
+      printf '%s\n' "$host" | LC_ALL=C grep -Eq '^\[[0-9A-Fa-f:.]+\]$' || return 1
+      ;;
+    *)
+      host="${authority%%:*}"
+      rest="${authority#"$host"}"
+      [ "${#host}" -le 253 ] &&
+        printf '%s\n' "$host" | LC_ALL=C grep -Eq '^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.?$' || return 1
+      ;;
+  esac
+  if [ -n "$rest" ]; then
+    port="${rest#:}"
+    [ "$rest" = ":$port" ] && printf '%s\n' "$port" | grep -Eq '^[0-9]{1,5}$' || return 1
+  fi
+  printf '%s' "${host%.}" | LC_ALL=C tr 'A-Z' 'a-z'
 }
 
 write_subscription_file() {
@@ -1847,71 +1996,64 @@ load_subscription_file() {
   # shellcheck disable=SC1090
   [ ! -L "$SUBSCRIPTION_DIR" ] && [ -f "$file" ] && [ ! -L "$file" ] || return 1
   valid_config_id "$(basename "$file" .conf)" || return 1
-  . "$file"
+  . "$file" || return 1
+  S_NAME="$(subscription_name_from_url "$S_URL")" || S_NAME='HTTPS subscription'
 }
 
 decode_base64_file() {
-  local src="$1"
-  local dst="$2"
-
-  awk '
-    BEGIN {
-      alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-      data = ""
-    }
-    {
-      gsub(/[ \t\r\n]/, "", $0)
-      gsub(/-/, "+", $0)
-      gsub(/_/, "/", $0)
-      data = data $0
-    }
-    END {
-      for (i = 1; i <= length(data); i += 4) {
-        c1 = substr(data, i, 1)
-        c2 = substr(data, i + 1, 1)
-        c3 = substr(data, i + 2, 1)
-        c4 = substr(data, i + 3, 1)
-        v1 = index(alphabet, c1) - 1
-        v2 = index(alphabet, c2) - 1
-        v3 = c3 == "=" || c3 == "" ? 0 : index(alphabet, c3) - 1
-        v4 = c4 == "=" || c4 == "" ? 0 : index(alphabet, c4) - 1
-        if (v1 < 0 || v2 < 0 || v3 < 0 || v4 < 0) exit 2
-        printf "%c", int(v1 * 4 + v2 / 16)
-        if (c3 != "=" && c3 != "") printf "%c", int((v2 % 16) * 16 + v3 / 4)
-        if (c4 != "=" && c4 != "") printf "%c", int((v3 % 4) * 64 + v4)
-      }
-    }
-  ' "$src" > "$dst"
+  local source="$1" output="$2" normalized="$RUNTIME_WORK/sub-base64"
+  local bytes
+  LC_ALL=C tr -d '[:space:]' < "$source" | tr '_-' '/+' > "$normalized" || return 1
+  bytes="$(wc -c < "$normalized")"
+  case "$((bytes % 4))" in
+    0) ;;
+    2) printf '==' >> "$normalized" ;;
+    3) printf '=' >> "$normalized" ;;
+    *) return 1 ;;
+  esac
+  base64 -d < "$normalized" > "$output"
 }
 
 fetch_subscription_links() {
-  local url="$1"
-  local out="$2"
-  local raw="$RUNTIME_WORK/sub-raw.$$"
-  local bytes
+  local url="$1" out="$2"
+  local raw="$RUNTIME_WORK/sub-raw" decoded="$RUNTIME_WORK/sub-decoded" input bytes
+  local max_bytes=1048576
 
-  case "$url" in
-    https://*) ;;
-    *) die_json "subscription URL must use https://" ;;
-  esac
+  [ "${#url}" -le 8192 ] && subscription_name_from_url "$url" >/dev/null ||
+    die_json "subscription URL must contain a valid HTTPS hostname"
 
-  curl -fsSL --proto '=https' --connect-timeout 10 --max-time 45 "$url" -o "$raw" ||
-    die_json "could not download subscription"
-  bytes="$(wc -c < "$raw" | tr -d ' ')"
-  [ "$bytes" -gt 0 ] && [ "$bytes" -le 1048576 ] || {
-    rm -f "$raw"
-    die_json "subscription response size is invalid"
-  }
-
-  if grep -q '^vless://' "$raw" 2>/dev/null; then
-    cp "$raw" "$out"
-  elif decode_base64_file "$raw" "$out" 2>/dev/null && grep -q '^vless://' "$out" 2>/dev/null; then
-    :
-  else
-    rm -f "$raw" "$out"
-    die_json "subscription did not contain supported VLESS links"
+  # Bound disk writes even when neither the server nor curl knows the size in advance.
+  # The private completion marker carries curl's status across a POSIX pipe.
+  local complete="$RUNTIME_WORK/sub-transfer-complete"
+  rm -f "$complete"
+  if ! {
+    if curl -q --globoff -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 \
+      --max-time 45 --max-filesize "$max_bytes" -- "$url"; then
+      : > "$complete"
+    fi
+  } 2>/dev/null | head -c "$((max_bytes + 1))" > "$raw" || [ ! -f "$complete" ]; then
+    die_json "could not download subscription within the size limit"
   fi
-  rm -f "$raw"
+  bytes="$(wc -c < "$raw")"
+  [ "$bytes" -gt 0 ] && [ "$bytes" -le "$max_bytes" ] ||
+    die_json "subscription response size is invalid"
+
+  input="$raw"
+  if ! grep -Eq '^[[:space:]]*vless(://|%3[aA])' "$raw"; then
+    decode_base64_file "$raw" "$decoded" 2>/dev/null ||
+      die_json "subscription did not contain supported VLESS links"
+    input="$decoded"
+  fi
+  # Reject before profile parsing or state changes. Counting invalid candidates
+  # too keeps work bounded even when the response has no usable profiles.
+  LC_ALL=C awk '
+    /^[[:space:]]*vless(:\/\/|%3[aA])/ {
+      if (++count > 64 || length($0) > 8192) exit 1
+      print
+    }
+    END { if (!count) exit 1 }
+  ' "$input" > "$out" || die_json "subscription has no supported links or exceeds the profile limit"
+  rm -f "$raw" "$decoded" "$RUNTIME_WORK/sub-base64" "$complete"
 }
 
 sync_subscription() {
@@ -1942,7 +2084,7 @@ sync_subscription() {
   rm -f "$links"
   [ "$count" -gt 0 ] || {
     rm -f "$seen"
-    die_json "subscription contained no usable VLESS Reality TCP profiles"
+    die_json "subscription contained no usable VLESS profiles"
   }
 
   selected="$(cat "$SELECTED_FILE" 2>/dev/null || true)"
@@ -1995,20 +2137,92 @@ subscription_json() {
   printf ']'
 }
 
+render_vless_stream_settings() {
+  local alpn="$P_ALPN" protocol separator=""
+
+  printf '{"network":'; json_string "$P_NETWORK"
+  printf ',"security":'; json_string "$P_SECURITY"
+  case "$P_SECURITY" in
+    reality)
+      printf ',"realitySettings":{"serverName":'; json_string "$P_SNI"
+      printf ',"fingerprint":'; json_string "$P_FINGERPRINT"
+      printf ',"publicKey":'; json_string "$P_PUBLIC_KEY"
+      printf ',"shortId":'; json_string "$P_SHORT_ID"
+      printf ',"spiderX":'; json_string "$P_SPIDERX"
+      printf '}'
+      ;;
+    tls)
+      printf ',"tlsSettings":{"useSystemCA":true,"serverName":'; json_string "$P_SNI"
+      printf ',"fingerprint":'; json_string "$P_FINGERPRINT"
+      if [ -n "$alpn" ]; then
+        printf ',"alpn":['
+        while [ -n "$alpn" ]; do
+          protocol="${alpn%%,*}"
+          printf '%s' "$separator"; json_string "$protocol"
+          separator=,
+          if [ "$alpn" = "$protocol" ]; then alpn=""; else alpn="${alpn#*,}"; fi
+        done
+        printf ']'
+      fi
+      if [ -n "$P_CERT_PIN" ]; then
+        printf ',"pinnedPeerCertSha256":'; json_string "$P_CERT_PIN"
+        # Older Xray ignores pcs. Make it reject the config if the binary is downgraded.
+        printf ',"pinnedPeerCertificateChainSha256":["requires-pcs"]'
+      fi
+      printf '}'
+      ;;
+  esac
+  case "$P_NETWORK" in
+    tcp) printf ',"tcpSettings":{}' ;;
+    ws|xhttp)
+      printf ',"%sSettings":{"path":' "$P_NETWORK"; json_string "$P_PATH"
+      if [ -n "$P_HTTP_HOST" ]; then
+        printf ',"host":'; json_string "$P_HTTP_HOST"
+      fi
+      if [ "$P_NETWORK" = xhttp ]; then
+        printf ',"mode":'; json_string "$P_XHTTP_MODE"
+      fi
+      printf '}'
+      ;;
+  esac
+  printf '}'
+}
+
+render_vless_outbound() {
+  printf '{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":'
+  json_string "$P_HOST"
+  printf ',"port":%s,"users":[{"id":' "$P_PORT"
+  json_string "$P_UUID"
+  printf ',"encryption":"none"'
+  if [ -n "$P_FLOW" ]; then
+    printf ',"flow":'; json_string "$P_FLOW"
+  fi
+  printf '}]}]},"streamSettings":'
+  render_vless_stream_settings
+  printf '}'
+}
+
+validate_vless_outbound() {
+  local work cfg result=0
+  detect_xray_paths
+  work="$(mktemp -d "$RUNTIME_WORK/vless-check.XXXXXX")" || return 1
+  cfg="$work/profile.json"
+  {
+    printf '{"outbounds":['
+    render_vless_outbound
+    printf ']}\n'
+  } > "$cfg" && "$XRAY_BIN" run -test -format json -config "$cfg" >/dev/null 2>&1 || result=1
+  rm -f "$cfg"
+  rmdir "$work"
+  return "$result"
+}
+
 render_xray_config() {
   local out="$1"
   local domains_src="$2"
   local ips_src="$3"
-  local host_json sni_json fp_json pbk_json sid_json spx_json uuid_json
-  local extra_direct_ip_json direct_domain_json direct_domain_rule_json flow_json
+  local extra_direct_ip_json direct_domain_json direct_domain_rule_json
 
-  host_json="$(json_config_escape "$P_HOST")"
-  sni_json="$(json_config_escape "$P_SNI")"
-  fp_json="$(json_config_escape "$P_FINGERPRINT")"
-  pbk_json="$(json_config_escape "$P_PUBLIC_KEY")"
-  sid_json="$(json_config_escape "$P_SHORT_ID")"
-  spx_json="$(json_config_escape "$P_SPIDERX")"
-  uuid_json="$(json_config_escape "$P_UUID")"
   extra_direct_ip_json="$(json_tail_from_file "$ips_src")"
   direct_domain_json="$(json_list_from_file "$domains_src")"
   direct_domain_rule_json=""
@@ -2024,17 +2238,12 @@ render_xray_config() {
 EOF
 )"
   fi
-  flow_json=""
-  if [ -n "$P_FLOW" ]; then
-    flow_json="$(printf ',\n                "flow": "%s"' "$(json_config_escape "$P_FLOW")")"
-  fi
-
   cat > "$out" <<EOF
 {
   "log": {
     "loglevel": "warning",
-    "access": "/tmp/xray-access.log",
-    "error": "/tmp/xray-error.log"
+    "access": $(json_string "$XRAY_ACCESS_LOG"),
+    "error": $(json_string "$XRAY_ERROR_LOG")
   },
   "dns": {
     "servers": ["1.1.1.1", "1.0.0.1", "8.8.8.8"],
@@ -2043,24 +2252,24 @@ EOF
   "inbounds": [
     {
       "tag": "socks-in",
-      "listen": "$LAN_IP",
+      "listen": "127.0.0.1",
       "port": 11808,
       "protocol": "socks",
-      "settings": {"auth": "noauth", "udp": true},
+      "settings": {"auth": "noauth", "udp": false},
       "sniffing": {
-        "enabled": true,
+        "enabled": false,
         "destOverride": ["http", "tls", "quic"],
         "routeOnly": false
       }
     },
     {
       "tag": "http-in",
-      "listen": "$LAN_IP",
+      "listen": "127.0.0.1",
       "port": 11809,
       "protocol": "http",
       "settings": {},
       "sniffing": {
-        "enabled": true,
+        "enabled": false,
         "destOverride": ["http", "tls"],
         "routeOnly": false
       }
@@ -2087,36 +2296,7 @@ EOF
     }
   ],
   "outbounds": [
-    {
-      "tag": "proxy",
-      "protocol": "vless",
-      "settings": {
-        "vnext": [
-          {
-            "address": "$host_json",
-            "port": $P_PORT,
-            "users": [
-              {
-                "id": "$uuid_json",
-                "encryption": "none"$flow_json
-              }
-            ]
-          }
-        ]
-      },
-      "streamSettings": {
-        "network": "tcp",
-        "security": "reality",
-        "realitySettings": {
-          "serverName": "$sni_json",
-          "fingerprint": "$fp_json",
-          "publicKey": "$pbk_json",
-          "shortId": "$sid_json",
-          "spiderX": "$spx_json"
-        },
-        "tcpSettings": {}
-      }
-    },
+$(render_vless_outbound),
     {"tag": "direct", "protocol": "freedom"},
     {"tag": "block", "protocol": "blackhole"}
   ],
@@ -2124,6 +2304,29 @@ EOF
     "domainMatcher": "hybrid",
     "domainStrategy": "IPIfNonMatch",
     "rules": [
+      {
+        "type": "field",
+        "inboundTag": ["socks-in", "http-in"],
+        "network": "tcp,udp",
+        "ip": [
+          "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+          "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16",
+          "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4", "$LAN_IP/32",
+          "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8"
+        ],
+        "outboundTag": "block"
+      },
+      {
+        "type": "field",
+        "inboundTag": ["socks-in", "http-in"],
+        "domain": ["domain:localhost", "domain:local", "domain:lan", "domain:home.arpa"],
+        "outboundTag": "block"
+      },
+      {
+        "type": "field",
+        "inboundTag": ["socks-in", "http-in"],
+        "outboundTag": "proxy"
+      },
       {
         "type": "field",
         "ip": [
@@ -2154,7 +2357,7 @@ EOF
       }$direct_domain_rule_json,
       {
         "type": "field",
-        "inboundTag": ["socks-in", "http-in", "transparent-in"],
+        "inboundTag": ["transparent-in"],
         "outboundTag": "proxy"
       }
     ]
@@ -2360,16 +2563,9 @@ restore_xray_lifecycle_state() {
 }
 
 adopted_xray_test() {
-  local config="$1" bin
-  bin="${VPN_UI_XRAY_BIN:-}"
-  if [ -z "$bin" ] && [ -x "${ROOT_PREFIX}/usr/local/bin/xray-latest" ]; then
-    bin="${ROOT_PREFIX}/usr/local/bin/xray-latest"
-  fi
-  if [ -z "$bin" ] && [ -z "$ROOT_PREFIX" ] && command -v xray >/dev/null 2>&1; then
-    bin="$(command -v xray)"
-  fi
-  [ -n "$bin" ] && [ -x "$bin" ] || return 1
-  "$bin" run -test -config "$config" >"$RUNTIME_WORK/adopted-xray-test.$$" 2>&1
+  local config="$1"
+  detect_xray_paths
+  "$XRAY_BIN" run -test -config "$config" >"$RUNTIME_WORK/adopted-xray-test.$$" 2>&1
 }
 
 tailscale_invariant_snapshot() {
@@ -2809,9 +3005,11 @@ write_adopted_profile_input() {
 
   is_ipv4 "$old_vps_ip" || return 1
   is_ipv4 "$P_VPS_IP" || return 1
-  cat > "$output" <<EOF
-{"address":"$(json_config_escape "$P_HOST")","port":$P_PORT,"uuid":"$(json_config_escape "$P_UUID")","flow":"$(json_config_escape "$P_FLOW")","server_name":"$(json_config_escape "$P_SNI")","fingerprint":"$(json_config_escape "$P_FINGERPRINT")","public_key":"$(json_config_escape "$P_PUBLIC_KEY")","short_id":"$(json_config_escape "$P_SHORT_ID")","spider_x":"$(json_config_escape "$P_SPIDERX")","old_vps_ip":"$old_vps_ip","new_vps_ip":"$P_VPS_IP"}
-EOF
+  {
+    printf '{"old_vps_ip":"%s","new_vps_ip":"%s","outbound":' "$old_vps_ip" "$P_VPS_IP"
+    render_vless_outbound
+    printf '}\n'
+  } > "$output" || return 1
   chmod 600 "$output"
 }
 
@@ -2841,6 +3039,7 @@ apply_adopted_rules() {
     old_vps_ip="$(detect_vps_ip_from_transparent)"
     [ -n "$old_vps_ip" ] || old_vps_ip="$P_VPS_IP"
     load_profile_id "$profile_id"
+    require_supported_profile
   fi
   validate_domain_rules_file "$domains_src" 2>"$RUNTIME_WORK/domain-validation.$$" ||
     die_json "domain rule validation failed: $(cat "$RUNTIME_WORK/domain-validation.$$" 2>/dev/null)"
@@ -2894,7 +3093,7 @@ apply_adopted_rules() {
     die_json "could not preserve Xray configuration ownership"
   }
   adopted_xray_test "$candidate" || {
-    die_json "Xray validation failed: $(cat "$RUNTIME_WORK/adopted-xray-test.$$" 2>/dev/null)"
+    die_json "Xray validation failed for the proposed configuration"
   }
   candidate_hash="$(sha256sum "$candidate" | awk '{print $1}')"
   printf '%s\n' "$candidate_hash" > "$OVERLAY_TRANSACTION/candidate.sha256"
@@ -2989,7 +3188,7 @@ apply_adopted_rules() {
   fi
   if [ -z "$failure" ]; then
     adopted_xray_test "$config_actual" ||
-      failure="installed Xray validation failed: $(cat "$RUNTIME_WORK/adopted-xray-test.$$" 2>/dev/null)"
+      failure="installed Xray validation failed"
   fi
   if [ -z "$failure" ]; then
     overlay_journal_write "$OVERLAY_TRANSACTION" restarting ||
@@ -3073,11 +3272,12 @@ render_and_apply() {
   local domains_src="$2"
   local ips_src="$3"
   local commit_routes="$4"
-  local ts tmpcfg transaction config_actual test_out failure="" rollback_failed=0
+  local ts tmpcfg transaction config_actual failure="" rollback_failed=0
   local xray_was_running=false transparent_was_running=false
 
   init_state
   load_profile_id "$id"
+  require_supported_profile
   ts="$(date +%Y%m%d-%H%M%S)"
   tmpcfg="$RUNTIME_WORK/xray-$ts.$$.json"
   transaction="$RUNTIME_WORK/native-apply.$$.preimage"
@@ -3086,9 +3286,8 @@ render_and_apply() {
   ensure_domain_rule_data "$domains_src"
   render_xray_config "$tmpcfg" "$domains_src" "$ips_src"
   if ! xray_test "$tmpcfg"; then
-    test_out="$(cat "$RUNTIME_WORK/xray-test.log" 2>/dev/null || true)"
     rm -f "$tmpcfg"
-    die_json "Xray validation failed: $(one_line "$test_out")"
+    die_json "Xray validation failed for the selected VLESS profile"
   fi
 
   mkdir "$transaction" && chmod 700 "$transaction" || {
@@ -3122,7 +3321,7 @@ render_and_apply() {
     failure="transparent endpoint update failed"
   if [ -z "$failure" ] && [ "$xray_was_running" = true ]; then
     restart_xray ||
-      failure="Xray restart did not reach a running daemon: $(cat "$RUNTIME_WORK/xray-restart.log" 2>/dev/null)"
+      failure="Xray restart did not reach a running daemon"
   elif [ -z "$failure" ] && service_running "$XRAY_SERVICE"; then
     failure="Xray was started by a configuration-only operation"
   fi
@@ -3437,46 +3636,118 @@ tcp_probe_ms() {
   }'
 }
 
-active_proxy_probe_ms() {
-  local value
-
-  detect_xray_paths
-  value="$(curl -4 -sS -o /dev/null \
-    --connect-timeout 4 --max-time 8 \
-    -x "socks5h://$LAN_IP:11808" \
-    -w '%{time_starttransfer}' "https://api.ipify.org/" 2>/dev/null || true)"
-  awk -v value="$value" 'BEGIN {
-    if (value + 0 <= 0) {
-      print "timeout"
-      exit
-    }
-    printf "%d ms\n", (value * 1000) + 0.5
-  }'
+probe_owns_listener() {
+  local pid="$1" address="$2" inode fd
+  inode="$(awk -v target="$address" '$2 == target && $4 == "0A" {print $10; exit}' /proc/net/tcp)"
+  [ -n "$inode" ] || return 1
+  for fd in /proc/"$pid"/fd/*; do
+    [ "$(readlink "$fd" 2>/dev/null)" = "socket:[$inode]" ] && return 0
+  done
+  return 1
 }
 
+# Measure one cold request through a private Xray with exactly one VLESS outbound.
+probe_profile_https() (
+  local body="$RUNTIME_WORK/profile.body" pid="" watchdog="" start_id="" i=0 result rc
+  local port address password
+
+  valid_profile_transport && valid_port "$P_PORT" || exit 1
+  [ -z "$P_CERT_PIN" ] || xray_supports_certificate_pin || exit 1
+  detect_xray_paths >/dev/null
+  IFS= read -r password < /proc/sys/kernel/random/uuid || exit 1
+  port=$((40000 + 0x${password%%-*} % 20000))
+  address="$(printf '0100007F:%04X' "$port")"
+  trap '
+    if [ -n "$watchdog" ]; then kill "$watchdog" 2>/dev/null; wait "$watchdog" 2>/dev/null; fi
+    if [ -n "$pid" ]; then kill -KILL "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; fi
+    rm -f "$body" "$RUNTIME_WORK/profile.json"
+  ' EXIT
+  trap 'exit 1' HUP INT TERM
+
+  cat > "$RUNTIME_WORK/profile.json" <<EOF || exit 1
+{
+  "log": {"access": "none", "error": "none"},
+  "inbounds": [{"listen": "127.0.0.1", "port": $port, "protocol": "socks",
+                "settings": {"auth": "password", "udp": false,
+                             "accounts": [{"user": "probe", "pass": "$password"}]}}],
+  "outbounds": [$(render_vless_outbound)]
+}
+EOF
+  GOMAXPROCS=1 "$XRAY_BIN" run -config "$RUNTIME_WORK/profile.json" >/dev/null 2>&1 9>&- &
+  pid="$!"
+  start_id="$(overlay_process_start_id "$pid")"
+  [ -n "$start_id" ] || exit 1
+
+  # Keep the lock until the probe is stopped even if the RPC caller disappears.
+  (
+    timer=""
+    trap '[ -z "$timer" ] || { kill "$timer" 2>/dev/null; wait "$timer" 2>/dev/null; }' EXIT
+    trap 'exit 0' HUP INT TERM
+    sleep 12 &
+    timer="$!"
+    wait "$timer" || exit 0
+    timer=""
+    if [ "$(overlay_process_start_id "$pid")" = "$start_id" ]; then
+      kill -KILL "$pid" 2>/dev/null
+    fi
+    rm -f "$body" "$RUNTIME_WORK/profile.json"
+  ) >/dev/null 2>&1 &
+  watchdog="$!"
+  # A port collision must fail before curl can talk to an unrelated proxy.
+  until probe_owns_listener "$pid" "$address"; do
+    kill -0 "$pid" 2>/dev/null && [ "$i" -lt 2 ] || exit 1
+    sleep 1
+    i=$((i + 1))
+  done
+
+  rc=0
+  result="$(LC_ALL=C curl -q -4 -fsS --proto '=https' --noproxy '' \
+    --connect-timeout 4 --max-time 8 --max-filesize 64 \
+    --proxy "socks5h://127.0.0.1:$port" --proxy-user "probe:$password" -o "$body" \
+    -w '%{http_code} %{time_starttransfer}' 'https://api.ipify.org/' 2>/dev/null)" || rc=$?
+  if [ "$rc" = 28 ]; then
+    printf 'timeout\n'
+    exit 0
+  fi
+  [ "$rc" = 0 ] || exit 1
+  # Require a complete, authenticated IPv4 echo before reporting TTFB.
+  awk -F. 'NR != 1 || NF != 4 { bad = 1 }
+    { for (i = 1; i <= NF; i++) if ($i !~ /^[0-9]+$/ || length($i) > 3 || $i > 255) bad = 1 }
+    END { exit (NR != 1 || bad) }' "$body" || exit 1
+  printf '%s\n' "$result" | LC_ALL=C awk '
+    NF == 2 && $1 == 200 && $2 ~ /^[0-9]+[.][0-9]+$/ && $2 > 0 && $2 <= 8 {
+      printf "%d ms\n", ($2 * 1000) + 0.5
+      ok = 1
+    }
+    END { exit !ok }'
+)
+
 profile_ping_cached() {
-  local id="$1"
-  local file="$PING_DIR/$id"
-  valid_config_id "$id" && [ -f "$file" ] && [ ! -L "$file" ] &&
-    cat "$file" || printf 'not tested'
+  local id="$1" file="$PING_DIR/$1" profile="$PROFILE_DIR/$1.conf" measured digest result now
+  if valid_config_id "$id" && [ ! -L "$RUNTIME_DIR" ] && [ ! -L "$PING_DIR" ] &&
+    [ ! -L "$PROFILE_DIR" ] && [ -f "$profile" ] && [ ! -L "$profile" ] &&
+    [ -f "$file" ] && [ ! -L "$file" ] &&
+    IFS=' ' read -r measured digest result < "$file" &&
+    printf '%s\n' "$measured" | grep -Eq '^[0-9]{1,10}$' &&
+    printf '%s\n' "$result" | grep -Eq '^([0-9]{1,4} ms|timeout|unavailable)$'; then
+    now="$(date +%s)"
+    if [ "$now" -ge "$measured" ] && [ "$((now - measured))" -lt 300 ] &&
+      [ "$(sha256sum "$profile" 2>/dev/null | awk '{print $1}')" = "$digest" ]; then
+      printf '%s\n' "$result"
+      return
+    fi
+  fi
+  printf 'not tested\n'
 }
 
 refresh_profile_ping() {
-  local id="$1"
-  local host="$2"
-  local port="$3"
-  local selected probe
-  mkdir -p "$PING_DIR"
-  selected="$(cat "$SELECTED_FILE" 2>/dev/null || true)"
-  if [ "$id" = "$selected" ]; then
-    active_proxy_probe_ms > "$PING_DIR/$id"
-    return
-  fi
-  probe="$(tcp_probe_ms "$host" "$port")"
-  case "$probe" in
-    timeout) printf '%s\n' "$probe" > "$PING_DIR/$id" ;;
-    *) printf 'tcp %s\n' "$probe" > "$PING_DIR/$id" ;;
-  esac
+  local id="$1" profile="$PROFILE_DIR/$1.conf" digest result
+  [ ! -L "$PROFILE_DIR" ] && [ -f "$profile" ] && [ ! -L "$profile" ] || return 1
+  digest="$(sha256sum "$profile" 2>/dev/null | awk '{print $1}')"
+  [ -n "$digest" ] && load_profile_file "$profile" || return 1
+  result="$(probe_profile_https)" || result=unavailable
+  printf '%s %s %s\n' "$(date +%s)" "$digest" "$result" > "$RUNTIME_WORK/latency" &&
+    mv -f "$RUNTIME_WORK/latency" "$PING_DIR/$id"
 }
 
 ping_numeric() {
@@ -3717,7 +3988,7 @@ run_domain_probe() {
   metrics="$(curl -4 -sS --connect-timeout 5 --max-time 12 \
     -o /dev/null \
     -w 'http_code=%{http_code}\ntime_total=%{time_total}\nlocal=%{local_ip}:%{local_port}\n' \
-    -x "socks5h://$LAN_IP:11808" "https://$domain/" 2>"$err")"
+    -x "socks5h://127.0.0.1:11808" "https://$domain/" 2>"$err")"
   rc=$?
   TEST_HTTP_CODE="$(printf '%s\n' "$metrics" | sed -n 's/^http_code=//p' | sed -n '1p')"
   TEST_TIME_TOTAL="$(printf '%s\n' "$metrics" | sed -n 's/^time_total=//p' | sed -n '1p')"
@@ -3959,6 +4230,16 @@ status_json() {
   selected="$(cat "$SELECTED_FILE" 2>/dev/null || true)"
 
   printf '{"ok":true,'
+  printf '"forwarding_guard":'
+  if nft list table inet premier_xray_restart >/dev/null 2>&1 ||
+    [ -e "$ROOT_PREFIX/etc/nftables.d/00-premier_xray_dependency.nft" ] ||
+    [ -e "$ROOT_PREFIX/etc/nftables.d/00-premier_xray_rollback.nft" ] ||
+    [ -e "$ROOT_PREFIX/etc/nftables.d/00-premier_xray_install.nft" ]; then
+    printf true
+  else
+    printf false
+  fi
+  printf ','
   printf '"selected":'
   json_string "$selected"
   printf ',"profiles":['
@@ -3971,6 +4252,7 @@ status_json() {
     [ "$id" = "$selected" ] && active="true"
     ping="$(profile_ping_cached "$id")"
     protocol="vless $P_NETWORK $P_SECURITY"
+    [ -z "$P_XHTTP_MODE" ] || protocol="$protocol ($P_XHTTP_MODE)"
     in_pool="false"
     pool_has_id "$id" && in_pool="true"
     if [ "$first" = "1" ]; then
@@ -4073,7 +4355,7 @@ cmd_add() {
   require_managed_ownership
   init_state
   parse_vless_url "$url"
-  write_profile_file
+  write_profile_file || die_json "could not save VLESS profile"
   status_json
 }
 
@@ -4129,7 +4411,7 @@ cmd_apply_rules() {
 }
 
 cmd_check() {
-  local selected tmpcfg test_out
+  local selected tmpcfg
 
   if adoption_state_load; then
     discover_active_xray_config || die_json "$ACTIVE_XRAY_DISCOVERY_ERROR"
@@ -4138,7 +4420,7 @@ cmd_check() {
     [ "$(config_sha256 "$OWNERSHIP_PATH")" = "$OWNERSHIP_CONFIG_HASH" ] ||
       die_json "adopted Xray configuration bytes changed outside Router UI"
     adopted_xray_test "$(host_path "$OWNERSHIP_PATH")" ||
-      die_json "Xray validation failed: $(one_line "$(cat "$RUNTIME_WORK/adopted-xray-test.$$" 2>/dev/null)")"
+      die_json "Xray validation failed for the adopted configuration"
     printf '{"ok":true,"configured":true,"mode":"adopted-overlay","message":"active adopted configuration validates"}\n'
     return 0
   fi
@@ -4150,13 +4432,13 @@ cmd_check() {
     return 0
   }
   load_profile_id "$selected"
+  require_supported_profile
   tmpcfg="$RUNTIME_WORK/check.$$.json"
   ensure_domain_rule_data "$DOMAINS_FILE"
   render_xray_config "$tmpcfg" "$DOMAINS_FILE" "$IPS_FILE"
   if ! xray_test "$tmpcfg"; then
-    test_out="$(cat "$RUNTIME_WORK/xray-test.log" 2>/dev/null || true)"
     rm -f "$tmpcfg"
-    die_json "Xray validation failed: $(one_line "$test_out")"
+    die_json "Xray validation failed for the selected VLESS profile"
   fi
   rm -f "$tmpcfg"
   printf '{"ok":true,"configured":true,"message":"configuration validates"}\n'
@@ -4179,10 +4461,19 @@ cmd_xray() {
   require_managed_ownership
   case "$mode" in
     on|enable|enabled)
+      detect_xray_paths
+      upgrade_generated_proxy_policy || die_json "could not apply the native explicit-proxy policy"
       start_xray_services
+      clear_restart_guard || die_json "could not reconcile the restart guard"
+      if [ -r "${ROOT_PREFIX}/usr/libexec/premier-router/maintenance-guard.sh" ]; then
+        . "${ROOT_PREFIX}/usr/libexec/premier-router/maintenance-guard.sh"
+        vpn_guard_clear install || die_json "could not remove the guarded-install forwarding block"
+      fi
       ;;
     off|disable|disabled)
       stop_xray_services
+      clear_restart_guard && clear_verified_maintenance_guards ||
+        die_json "could not remove the maintenance forwarding guard after VPN Off"
       ;;
     *)
       die_json "xray mode must be on or off"
@@ -4192,31 +4483,34 @@ cmd_xray() {
 }
 
 cmd_refresh_pings() {
-  local f id running
+  local id="${1:-}" f
   require_managed_ownership
-  init_state
-  running=0
-  for f in "$PROFILE_DIR"/*.conf; do
-    [ -f "$f" ] || continue
-    load_profile_file "$f" || continue
-    id="$(basename "$f" .conf)"
-    rm -f "$PING_DIR/$id"
-    refresh_profile_ping "$id" "$P_HOST" "$P_PORT" &
-    running=$((running + 1))
-    if [ "$running" -ge 6 ]; then
-      wait
-      running=0
+
+  [ ! -L "$RUNTIME_DIR" ] && [ ! -L "$PING_DIR" ] && [ ! -L "$PING_DIR/.lock" ] ||
+    die_json "unsafe VPN runtime storage"
+  mkdir -p "$PING_DIR" && chmod 700 "$RUNTIME_DIR" "$PING_DIR" ||
+    die_json "could not initialize private VPN runtime storage"
+  (
+    flock -n 9 || die_json "a VPN latency check is already running"
+    for f in "$PING_DIR"/*; do
+      [ -f "$f" ] && [ ! -f "$PROFILE_DIR/${f##*/}.conf" ] && rm -f "$f"
+    done
+    if [ -n "$id" ]; then
+      valid_config_id "$id" || die_json "invalid profile identifier"
+      refresh_profile_ping "$id" || die_json "could not refresh this profile"
+      printf '{"ok":true,"ping":'
+      json_string "$(profile_ping_cached "$id")"
+      printf '}\n'
+    else
+      for f in "$PROFILE_DIR"/*.conf; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        id="$(basename "$f" .conf)"
+        valid_config_id "$id" || continue
+        refresh_profile_ping "$id" || die_json "could not refresh a saved profile"
+      done
+      status_json
     fi
-  done
-  wait
-  for f in "$PROFILE_DIR"/*.conf; do
-    [ -f "$f" ] || continue
-    id="$(basename "$f" .conf)"
-    [ -s "$PING_DIR/$id" ] &&
-      grep -Eq '^(timeout|[0-9]+ ms|tcp [0-9]+ ms)$' "$PING_DIR/$id" ||
-      die_json "reachability refresh did not produce a fresh result for every profile"
-  done
-  status_json
+  ) 9>"$PING_DIR/.lock"
 }
 
 cmd_subscription_add() {
@@ -4227,7 +4521,7 @@ cmd_subscription_add() {
   url="$(trim_input "$url")"
   case "$url" in https://*) ;; *) die_json "subscription URL must use https://" ;; esac
   id="$(subscription_id_from_url "$url")"
-  name="$(subscription_name_from_url "$url")"
+  name="$(subscription_name_from_url "$url")" || die_json "invalid HTTPS subscription hostname"
   sync_subscription "$id" "$name" "$url"
   status_json
 }
@@ -4276,6 +4570,9 @@ cmd_validate_vless() {
   json_string "$P_HOST"
   printf ',"port":'
   json_string "$P_PORT"
+  printf ',"network":'; json_string "$P_NETWORK"
+  printf ',"security":'; json_string "$P_SECURITY"
+  printf ',"mode":'; json_string "$P_XHTTP_MODE"
   printf '}}\n'
 }
 
@@ -4354,7 +4651,6 @@ best_pool_profile() {
     f="$PROFILE_DIR/$id.conf"
     load_profile_file "$f" || continue
     probe="$(tcp_probe_ms "$P_HOST" "$P_PORT")"
-    printf '%s\n' "$probe" > "$PING_DIR/$id"
     numeric="$(ping_numeric "$probe")"
     [ -n "$numeric" ] || continue
     if [ -z "$best_ms" ] || [ "$numeric" -lt "$best_ms" ]; then
@@ -4391,6 +4687,7 @@ cmd_auto_tick() {
   local best_id best_ms due threshold
 
   update_mutation_status || exit 0
+  reconcile_install_guard || exit 0
   [ "$UPDATE_MUTATIONS_ALLOWED" = true ] || exit 0
   if adoption_state_load; then
     require_adopted_ownership
@@ -4411,7 +4708,6 @@ cmd_auto_tick() {
 
   load_profile_file "$selected_file" || return 1
   probe="$(tcp_probe_ms "$P_HOST" "$P_PORT")"
-  printf '%s\n' "$probe" > "$PING_DIR/$selected"
   current_ms="$(ping_numeric "$probe")"
 
   if [ "$AUTO_FAILOVER" = "1" ]; then
@@ -4647,6 +4943,12 @@ trap 'overlay_process_cleanup; rm -rf "$RUNTIME_WORK"' EXIT
 trap 'exit 130' HUP INT TERM
 
 case "${1:-status}" in
+  init|add|select|delete|adoption-confirm|overlay-recover|apply-rules|device|xray|reconcile-forwarding|subscription-add|subscription-sync|subscription-delete|auto-config|auto-tick)
+    mutation_lock_acquire
+    ;;
+esac
+
+case "${1:-status}" in
   version)
     sed -n '1p' "$VERSION_FILE" 2>/dev/null || printf 'unknown\n'
     ;;
@@ -4681,7 +4983,7 @@ case "${1:-status}" in
     vpn_summary_json
     ;;
   refresh-pings)
-    cmd_refresh_pings
+    cmd_refresh_pings "${2:-}"
     ;;
   add)
     [ -n "${2:-}" ] || die_json "add requires a VLESS link"
@@ -4712,6 +5014,9 @@ case "${1:-status}" in
     ;;
   check)
     cmd_check
+    ;;
+  reconcile-forwarding)
+    reconcile_install_guard
     ;;
   device-bypass-sync)
     [ "$#" -eq 1 ] || die_json "device-bypass-sync takes no arguments"

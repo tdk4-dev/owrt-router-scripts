@@ -4,9 +4,13 @@ START=5
 STOP=89
 
 start() {
+	local logdir=/var/run/premier-router-vpn-ui
+	[ ! -L "$logdir" ] && (umask 077; mkdir -p "$logdir") &&
+		chmod 700 "$logdir" || return 1
 	# Deliberately synchronous: an interrupted application transaction must be
 	# resolved before rpcd, uhttpd, or cron can expose/use mixed state.
 	/usr/sbin/vpn-ui-update recover || return 1
+	/usr/sbin/vpn-ui reconcile-forwarding >/dev/null 2>&1 || true
 	[ ! -d /etc/premier-router/xray-transactions ] ||
 		/usr/sbin/vpn-ui overlay-recover >/dev/null
 }

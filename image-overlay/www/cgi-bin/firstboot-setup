@@ -68,6 +68,9 @@ adguard_available() {
 }
 
 bootstrap() {
+  if [ -e "$STATE_DIR/package-install" ] || [ -L "$STATE_DIR/package-install" ]; then
+    fail "Package installations use authenticated LuCI: Network > VPN Panel."
+  fi
   local adguard_available_json=false
   adguard_available && adguard_available_json=true
   header_json "200 OK"

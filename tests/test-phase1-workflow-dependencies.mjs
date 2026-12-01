@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = file => fs.readFile(path.join(root, file), 'utf8');
-const [ci, preflight, candidate, release, runner, historicalCandidate, historicalRelease, publisher] = await Promise.all([
+const [ci, preflight, candidate, release, runner, historicalCandidate, historicalRelease, publisher, signer, signerGate] = await Promise.all([
 	read('.github/workflows/ci.yml'),
 	read('.github/workflows/router-ui-source-preflight.yml'),
 	read('.github/workflows/validate-router-ui-candidate.yml'),
@@ -14,7 +14,9 @@ const [ci, preflight, candidate, release, runner, historicalCandidate, historica
 	read('tests/run-router-ui-source-preflight.sh'),
 	read('docs/historical-workflows/validate-router-ui-candidate-rc15.yml'),
 	read('docs/historical-workflows/release-vpn-panel-rc15.yml'),
-	read('publish-vpn-panel-release.sh')
+	read('publish-vpn-panel-release.sh'),
+	read('.github/workflows/sign-router-ui-release.yml'),
+	read('scripts/verify-production-signing-input.sh')
 ]);
 
 const jobBlocks = source => {
@@ -89,50 +91,56 @@ assert.match(candidate, /needs: \[validate-inputs, source-preflight\]/);
 assert.match(candidate, /needs\.source-preflight\.outputs\.verified_sha == inputs\.source_sha/);
 assertDangerousJobsGated(candidate, 'candidate');
 
-for (const [source, label] of [[candidate, 'prepare'], [release, 'verify']]) {
+for (const [source, label] of [[candidate, 'prepare'], [release, 'verify'], [signer, 'sign']]) {
 	assert.match(source, /^  workflow_dispatch:/m);
 	assert.doesNotMatch(source, /^  (push|pull_request|workflow_call):/m);
 	assert.match(source, /contents: read/);
 	assert.doesNotMatch(source, /contents: write|gh release|publish-vpn-panel-release\.sh|git tag|git push/);
 	assert.doesNotMatch(source, /build-openwrt-custom-image|stage-factory|build-synthetic-next|validate-rc15|router-ui-vm-gate|REQUIRE_IMAGES: ['"]1['"]/);
-	assert.match(source, /0\.7\.11-rc\.24:0\.7\.11~rc24-1:candidate\|0\.7\.11:0\.7\.11-1:stable/);
-	assert.match(source, /verify-router-ui-package-candidate\.py artifacts/);
-	assert.match(source, /--source-sha "\$SOURCE_SHA" --source-tree "\$SOURCE_TREE"/);
-	assertDangerousJobsGated(source, label);
+	assert.match(label === 'sign' ? signerGate : source, /0\.7\.11-rc\.24:0\.7\.11~rc24-1:candidate\|0\.7\.11:0\.7\.11-1:stable\|0\.7\.12:0\.7\.12-1:stable/);
+	if (label !== 'prepare') {
+		assert.match(source, /verify-router-ui-package-candidate\.py artifacts/);
+		assert.match(source, /--source-sha "\$SOURCE_SHA" --source-tree "\$SOURCE_TREE"/);
+	}
+	if (label !== 'sign') assertDangerousJobsGated(source, label);
 }
 assert.match(candidate, /test "\$SOURCE_SHA" = "\$WORKFLOW_SHA"/);
-assert.match(candidate, /test "\$CUSTODY_CONFIRMED" = true/);
-assert.match(candidate, /custody_record_sha256:/);
-assert.match(candidate, /"\$CUSTODY_RECORD_SHA256" \| grep -Eq '\^\[0-9a-f\]\{64\}\$'/);
+assert.match(signer, /test "\$CUSTODY_CONFIRMED" = true/);
+assert.match(signer, /custody_record_sha256:/);
+assert.match(signer, /"\$CUSTODY_RECORD_SHA256" \| grep -Eq '\^\[0-9a-f\]\{64\}\$'/);
 assert.match(candidate, /matrix:\n        side: \[a, b\]/);
 assert.match(candidate, /diff -ur "\$RUNNER_TEMP\/a\/ipk" "\$RUNNER_TEMP\/b\/ipk"/);
 assert.match(candidate, /diff -ur "\$RUNNER_TEMP\/a\/feed" "\$RUNNER_TEMP\/b\/feed"/);
-assert.match(candidate, /environment: router-ui-production-signing/);
-assert.match(candidate, /inputs\.custody_confirmed && inputs\.custody_record_sha256 != ''/);
-assert.match(candidate, /mktemp -d \/dev\/shm\/router-ui-signing/);
-assert.match(candidate, /unset FACTORY_PRODUCT_VERSION/);
-assert.match(candidate, /trap cleanup_secret EXIT\n/);
+assert.doesNotMatch(candidate, /ROUTER_UI_USIGN_SECRET_KEY|router-ui-production-signing|sign-and-stage/);
+assert.match(jobBlocks(signer)['verify-main-input'], /github.ref == 'refs\/heads\/main' && github.ref_protected && inputs.source_sha == github.sha/);
+assert.doesNotMatch(jobBlocks(signer)['verify-main-input'], /secrets\.|environment:/);
+assert.match(jobBlocks(signer)['sign-and-stage'], /needs: verify-main-input/);
+assert.match(jobBlocks(signer)['sign-and-stage'], /github.ref == 'refs\/heads\/main' && github.ref_protected && inputs.source_sha == github.sha/);
+assert.match(signer, /environment: router-ui-production-signing/);
+assert.match(signer, /mktemp -d \/dev\/shm\/router-ui-signing/);
+assert.match(signer, /unset FACTORY_PRODUCT_VERSION/);
+assert.match(signer, /trap cleanup_secret EXIT\n/);
 for (const [signal, code] of [['HUP', 129], ['INT', 130], ['TERM', 143]])
-	assert.ok(candidate.includes(`trap 'exit ${code}' ${signal}`));
-assert.match(candidate, /test ! -e "\$ROUTER_UI_SIGNING_KEY" && test ! -e "\$signing_dir"/);
-assert.match(candidate, /cp -R "\$RUNNER_TEMP\/canonical\/build-provenance" "\$RUNNER_TEMP\/prepared\/"/);
+	assert.ok(signer.includes(`trap 'exit ${code}' ${signal}`));
+assert.match(signer, /test ! -e "\$ROUTER_UI_SIGNING_KEY" && test ! -e "\$signing_dir"/);
+assert.match(signer, /cp -R "\$RUNNER_TEMP\/canonical\/build-provenance" "\$RUNNER_TEMP\/prepared\/"/);
 for (const evidence of ['build-environment.txt', 'usign-binary.sha256', 'build-inputs.json',
 	'dpkg-query -W', 'ImageOS', 'ImageVersion', 'workflow-provenance.json',
 	'GITHUB_WORKFLOW_REF', 'GITHUB_RUN_ATTEMPT', 'no external feed or SDK'])
-	assert.ok(candidate.includes(evidence), `preparation must retain ${evidence}`);
+	assert.ok((candidate + signer).includes(evidence), `preparation must retain ${evidence}`);
 assert.equal((candidate.match(/\.\/scripts\/build-openwrt-ipks\.sh/g) || []).length, 1);
 assert.match(release, /source_sha: \$\{\{ inputs\.source_sha \}\}/);
 assert.match(release, /needs: \[validate-inputs, source-preflight\]/);
 assert.match(release, /prepared-router-ui-package-candidate-/);
 assert.match(release, /artifact_zip_sha256:/);
 assert.match(release, /sha256sum -c -/);
-assert.match(release, /\.path == "\.github\/workflows\/validate-router-ui-candidate\.yml"/);
+assert.match(release, /\.path == "\.github\/workflows\/sign-router-ui-release\.yml"/);
 assert.match(release, /\.conclusion == "success" and \.head_sha == \$source/);
 assert.match(release, /python3 -I - <<'PY'/);
 assert.match(release, /build_inputs_sha256\[\$side\] == \$digest/);
 assert.match(release, /\.run_attempt == \(\$run\[0\]\.run_attempt \| tostring\)/);
 assert.doesNotMatch(release, /ROUTER_UI_USIGN_SECRET_KEY|environment: router-ui-production-signing|build-openwrt-ipks|sign-opkg-feed|stage-router-release/);
-assert.match(publisher, /0\.7\.11-rc\.24\|0\.7\.11\)/);
+assert.match(publisher, /0\.7\.11-rc\.24\|0\.7\.11\|0\.7\.12\)/);
 assert.match(publisher, /verify-router-ui-package-candidate\.py" artifacts/);
 assert.match(publisher, /--source-sha "\$TAG_COMMIT" --source-tree/);
 assert.match(publisher, /validate_release "\$RELEASE_DIR"/);
@@ -163,10 +171,11 @@ const checkGate = (overrides, success) => {
 };
 checkGate({}, true);
 checkGate({APP_VERSION: '0.7.11', PACKAGE_VERSION: '0.7.11-1', RELEASE_CHANNEL: 'stable'}, true);
+checkGate({APP_VERSION: '0.7.12', PACKAGE_VERSION: '0.7.12-1', RELEASE_CHANNEL: 'stable'}, true);
 for (const overrides of [
-	{CUSTODY_CONFIRMED: 'false'}, {CUSTODY_RECORD_SHA256: ''}, {CUSTODY_RECORD_SHA256: 'b'.repeat(63)},
-	{CUSTODY_RECORD_SHA256: 'g'.repeat(64)}, {WORKFLOW_SHA: 'c'.repeat(40)}, {SOURCE_SHA: 'main'},
+	{WORKFLOW_SHA: 'c'.repeat(40)}, {SOURCE_SHA: 'main'},
 	{APP_VERSION: '0.7.11-rc.15', PACKAGE_VERSION: '0.7.11~rc15-1'},
-	{APP_VERSION: '0.7.11'}, {RELEASE_CHANNEL: 'stable'}
+	{APP_VERSION: '0.7.11'}, {RELEASE_CHANNEL: 'stable'},
+	{APP_VERSION: '0.7.12', PACKAGE_VERSION: '0.7.11-1', RELEASE_CHANNEL: 'stable'}
 ]) checkGate(overrides, false);
 console.log('Exact-SHA preflight, custody-gated package preparation, retained verification and historical separation passed');

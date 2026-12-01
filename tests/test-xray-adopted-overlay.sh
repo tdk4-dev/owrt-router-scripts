@@ -64,15 +64,24 @@ if "$UCODE" "$OVERLAY" inspect "$INCOMPATIBLE_FIXTURE" \
   exit 1
 fi
 jq -e '.ok == false and
-  (.error | contains("outside the supported single-server Reality TCP layout"))' \
+  (.error | contains("outside the supported single-server transport layout"))' \
   "$TMP_ROOT/incompatible-result.json" >/dev/null
 
 PLANNED_PROFILE_INPUT="$TMP_ROOT/planned-profile-input.json"
 PLANNED_PROFILE_CANDIDATE="$TMP_ROOT/planned-profile-candidate.json"
 cat > "$PLANNED_PROFILE_INPUT" <<'EOF'
-{"address":"203.0.113.11","port":8443,"uuid":"00000000-0000-4000-8000-000000000009","flow":"xtls-rprx-vision","server_name":"rc12.example.invalid","fingerprint":"firefox","public_key":"rc12-sanitized-public-key","short_id":"0123456789abcdef","spider_x":"/rc12","old_vps_ip":"203.0.113.10","new_vps_ip":"203.0.113.11"}
+{"old_vps_ip":"203.0.113.10","new_vps_ip":"203.0.113.11","outbound":{"protocol":"vless","settings":{"vnext":[{"address":"203.0.113.11","port":8443,"users":[{"id":"00000000-0000-4000-8000-000000000009","encryption":"none","flow":"xtls-rprx-vision"}]}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"serverName":"rc12.example.invalid","fingerprint":"firefox","publicKey":"rc12-sanitized-public-key","shortId":"0123456789abcdef","spiderX":"/rc12"}}}}
 EOF
-"$UCODE" "$OVERLAY" patch-profile "$SOURCE" 3 4 "$DOMAINS" "$IPS" \
+if "$UCODE" "$OVERLAY" patch-profile "$SOURCE" 3 4 "$DOMAINS" "$IPS" \
+  "$PLANNED_PROFILE_CANDIDATE" "$PLANNED_PROFILE_INPUT" > "$TMP_ROOT/unowned-profile-patch.json"; then
+  printf '%s\n' 'Untagged owner rule unexpectedly accepted for endpoint change' >&2
+  exit 1
+fi
+jq -e '.ok == false and (.error | contains("owner-declared"))' "$TMP_ROOT/unowned-profile-patch.json" >/dev/null
+OWNED_SOURCE="$TMP_ROOT/owned-source.json"
+jq '.routing.rules += [{type:"field",ruleTag:"premier-router-endpoint",ip:["203.0.113.10/32"],outboundTag:"direct"}]' \
+  "$SOURCE" > "$OWNED_SOURCE"
+"$UCODE" "$OVERLAY" patch-profile "$OWNED_SOURCE" 3 4 "$DOMAINS" "$IPS" \
   "$PLANNED_PROFILE_CANDIDATE" "$PLANNED_PROFILE_INPUT" \
   > "$TMP_ROOT/planned-profile-patch.json"
 jq -e '.ok and .profile_updated and .non_managed_semantics_unchanged and
@@ -83,9 +92,36 @@ jq -e '
   .outbounds[0].settings.vnext[0].port == 8443 and
   .outbounds[0].streamSettings.network == "tcp" and
   .outbounds[0].streamSettings.security == "reality" and
-  .routing.rules[0].ip[3] == "203.0.113.11/32"
+  .routing.rules[0].ip[3] == "203.0.113.10/32" and
+  .routing.rules[-1].ip == ["203.0.113.11/32"]
 ' "$PLANNED_PROFILE_CANDIDATE" >/dev/null
 [ "$(sha256sum "$SOURCE" | awk '{print $1}')" = "$SOURCE_HASH" ]
+
+jq '.outbounds[0].streamSettings.sockopt = {mark: 23}' "$OWNED_SOURCE" > "$TMP_ROOT/sockopt.json"
+jq '.outbound.streamSettings = {network:"xhttp",security:"tls",
+    xhttpSettings:{path:"/transport",mode:"packet-up"},
+    tlsSettings:{serverName:"router.example.invalid",alpn:["h2"]}} |
+    del(.outbound.settings.vnext[0].users[0].flow)' "$PLANNED_PROFILE_INPUT" > "$TMP_ROOT/xhttp-input.json"
+"$UCODE" "$OVERLAY" patch-profile "$TMP_ROOT/sockopt.json" 3 4 "$DOMAINS" "$IPS" \
+  "$TMP_ROOT/xhttp-candidate.json" "$TMP_ROOT/xhttp-input.json" >/dev/null
+"$UCODE" "$OVERLAY" read-profile "$TMP_ROOT/xhttp-candidate.json" | jq -e '
+  .NETWORK == "xhttp" and .SECURITY == "tls" and .FLOW == "" and
+  .XHTTP_MODE == "packet-up" and .ALPN == "h2" and .PATH == "/transport"
+' >/dev/null
+jq -e '
+  .outbounds[0].streamSettings | .sockopt.mark == 23 and
+    (has("realitySettings") or has("tcpSettings") or has("wsSettings") | not)
+' "$TMP_ROOT/xhttp-candidate.json" >/dev/null
+jq '.old_vps_ip = .new_vps_ip' "$PLANNED_PROFILE_INPUT" > "$TMP_ROOT/tcp-input.json"
+"$UCODE" "$OVERLAY" patch-profile "$TMP_ROOT/xhttp-candidate.json" 3 4 "$DOMAINS" "$IPS" \
+  "$TMP_ROOT/tcp-candidate.json" "$TMP_ROOT/tcp-input.json" >/dev/null
+"$UCODE" "$OVERLAY" read-profile "$TMP_ROOT/tcp-candidate.json" | jq -e '
+  .NETWORK == "tcp" and .SECURITY == "reality" and .FLOW == "xtls-rprx-vision"
+' >/dev/null
+jq -e '
+  .outbounds[0].streamSettings | .sockopt.mark == 23 and
+    (has("tlsSettings") or has("xhttpSettings") | not)
+' "$TMP_ROOT/tcp-candidate.json" >/dev/null
 
 VALERA_FULL="$TMP_ROOT/valera-full-panel.json"
 PROFILE_INPUT="$TMP_ROOT/profile-input.json"
@@ -101,12 +137,13 @@ jq '.routing.rules = [
   },
   .routing.rules[1],
   .routing.rules[0],
-  .routing.rules[2]
+  .routing.rules[2],
+  {type:"field",ruleTag:"premier-router-endpoint",ip:["198.51.100.200/32"],outboundTag:"direct"}
 ]' "$VALERA_FIXTURE" > "$VALERA_FULL"
 jq -r '.routing.rules[2].domain[]' "$VALERA_FULL" > "$PROFILE_DOMAINS"
 jq -r '.routing.rules[1].ip[]' "$VALERA_FULL" > "$PROFILE_IPS"
 cat > "$PROFILE_INPUT" <<'EOF'
-{"address":"198.51.100.201","port":8443,"uuid":"00000000-0000-4000-8000-000000000007","flow":"","server_name":"next.example.invalid","fingerprint":"firefox","public_key":"next-sanitized-public-key","short_id":"fedcba9876543210","spider_x":"/next","old_vps_ip":"198.51.100.200","new_vps_ip":"198.51.100.201"}
+{"old_vps_ip":"198.51.100.200","new_vps_ip":"198.51.100.201","outbound":{"protocol":"vless","settings":{"vnext":[{"address":"198.51.100.201","port":8443,"users":[{"id":"00000000-0000-4000-8000-000000000007","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"serverName":"next.example.invalid","fingerprint":"firefox","publicKey":"next-sanitized-public-key","shortId":"fedcba9876543210","spiderX":"/next"}}}}
 EOF
 "$UCODE" "$OVERLAY" patch-profile "$VALERA_FULL" 2 1 "$PROFILE_DOMAINS" "$PROFILE_IPS" \
   "$PROFILE_CANDIDATE" "$PROFILE_INPUT" > "$TMP_ROOT/profile-patch.json"
@@ -119,9 +156,10 @@ jq -e '
   .outbounds[0].settings.vnext[0].users[0].id == "00000000-0000-4000-8000-000000000007" and
   (.outbounds[0].settings.vnext[0].users[0] | has("flow") | not) and
   .outbounds[0].streamSettings.realitySettings.serverName == "next.example.invalid" and
-  .routing.rules[0].ip[9] == "198.51.100.201/32" and
+  .routing.rules[0].ip[9] == "198.51.100.200/32" and
+  .routing.rules[4].ip == ["198.51.100.201/32"] and
   (.routing.rules[1].ip | length) == 14 and (.routing.rules[2].domain | length) == 166 and
-  .routing.domainStrategy == "AsIs" and (.inbounds | length) == 2 and (.routing.rules | length) == 4
+  .routing.domainStrategy == "AsIs" and (.inbounds | length) == 2 and (.routing.rules | length) == 5
 ' "$PROFILE_CANDIDATE" >/dev/null
 jq -S '
   .outbounds[0].settings.vnext[0].address = "managed" |
@@ -130,7 +168,7 @@ jq -S '
   .outbounds[0].streamSettings.network = "managed" |
   .outbounds[0].streamSettings.security = "managed" |
   .outbounds[0].streamSettings.realitySettings = {} |
-  .routing.rules[0].ip = ["managed"] |
+  .routing.rules[4].ip = ["managed"] |
   .routing.rules[1].ip = ["managed"] |
   .routing.rules[2].domain = ["managed"]
 ' "$VALERA_FULL" > "$TMP_ROOT/profile-source-unmanaged.json"
@@ -141,7 +179,7 @@ jq -S '
   .outbounds[0].streamSettings.network = "managed" |
   .outbounds[0].streamSettings.security = "managed" |
   .outbounds[0].streamSettings.realitySettings = {} |
-  .routing.rules[0].ip = ["managed"] |
+  .routing.rules[4].ip = ["managed"] |
   .routing.rules[1].ip = ["managed"] |
   .routing.rules[2].domain = ["managed"]
 ' "$PROFILE_CANDIDATE" > "$TMP_ROOT/profile-candidate-unmanaged.json"
@@ -214,7 +252,7 @@ jq -e '.mode == "native-generated" and .healthy == true and
 printf '%s\n' 'full:native-managed.invalid' > "$TMP_ROOT/native-domains"
 printf '%s\n' '198.51.100.0/24' > "$TMP_ROOT/native-ips"
 PREMIER_ROUTER_HOST_TEST=1 VPN_UI_SOURCE_ONLY=1 VPN_UI_ROOT_PREFIX="$CLEAN_ROOT" \
-  sh -c '. "$1"; P_HOST=198.51.100.6; P_SNI=example.invalid; P_FINGERPRINT=chrome;
+  sh -c '. "$1"; reset_profile_vars; P_HOST=198.51.100.6; P_SNI=example.invalid; P_FINGERPRINT=chrome;
     P_PUBLIC_KEY=public-key; P_SHORT_ID=0123456789abcdef; P_SPIDERX=/;
     P_UUID=00000000-0000-4000-8000-000000000006; P_PORT=443; P_FLOW="";
     P_VPS_IP=198.51.100.6; LAN_IP=192.0.2.1;
@@ -418,11 +456,11 @@ backend ownership_status_json > "$TMP_ROOT/capability-drift.json"
 jq -e '.mode == "adopted-overlay" and .healthy == false and
   .config_matches == true and .discovery_matches == true and
   .capability_matches == false and .selectors_match == false and
-  (.error | contains("outside the supported single-server Reality TCP layout"))' \
+  (.error | contains("outside the supported single-server transport layout"))' \
   "$TMP_ROOT/capability-drift.json" >/dev/null
 backend cmd_device disable 02:00:00:00:00:07 192.0.2.7 > "$TMP_ROOT/capability-mutation.json"
 jq -e '.ok == false and
-  (.error | contains("outside the supported single-server Reality TCP layout"))' \
+  (.error | contains("outside the supported single-server transport layout"))' \
   "$TMP_ROOT/capability-mutation.json" >/dev/null
 cp "$TMP_ROOT/supported-config.json" "$CONFIG"
 cp "$TMP_ROOT/supported-ownership.json" "$FAKE_ROOT/etc/premier-router/xray-ownership.json"
@@ -445,7 +483,8 @@ VPN_UI_TEST_ADOPT_HOLD_AFTER_LOCK=2 \
     > "$TMP_ROOT/concurrent-first.json" &
 concurrent_pid=$!
 tries=0
-while [ ! -f "$FAKE_ROOT/etc/premier-router/xray-transactions/lock/owner" ]; do
+guard="$FAKE_ROOT/etc/premier-router/xray-transactions/lock.guard"
+while [ ! -f "$guard" ] || (exec 8>>"$guard"; flock -n 8); do
   tries=$((tries + 1))
   [ "$tries" -lt 50 ] || { printf 'overlay lock did not appear\n' >&2; exit 1; }
   sleep 0.1
@@ -515,7 +554,7 @@ if VPN_UI_TEST_ADOPT_CRASH_AFTER=rules \
 else
   [ "$?" -eq 99 ]
 fi
-[ -d "$FAKE_ROOT/etc/premier-router/xray-transactions/lock" ]
+[ -f "$FAKE_ROOT/etc/premier-router/xray-transactions/lock.guard" ]
 [ "$(sha256sum "$CONFIG" | awk '{print $1}')" = "$ROLLBACK_CONFIG_HASH" ]
 backend cmd_overlay_recover > "$TMP_ROOT/recover-rules.json"
 jq -e '.ok and .recovered' "$TMP_ROOT/recover-rules.json" >/dev/null

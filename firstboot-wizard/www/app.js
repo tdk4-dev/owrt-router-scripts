@@ -38,6 +38,7 @@ const steps = [
 
 const state = {
   ready: false,
+  blocked: '',
   step: 0,
   errors: [],
   applying: false,
@@ -555,6 +556,11 @@ function render() {
     return;
   }
 
+  if (state.blocked) {
+    app.innerHTML = `<div class="setup"><div class="content"><p>${escapeHtml(state.blocked)}</p><a href="/cgi-bin/luci/">Open LuCI</a></div></div>`;
+    return;
+  }
+
   const step = steps[state.step];
   app.innerHTML = `
     <section class="setup">
@@ -702,6 +708,12 @@ async function bootstrap() {
 
   const response = await fetch(apiUrl('bootstrap'));
   const payload = await response.json();
+  if (!payload.ok) {
+    state.blocked = (payload.errors || ['Setup is unavailable.']).join(' ');
+    state.ready = true;
+    render();
+    return;
+  }
   const data = payload.data || {};
 
   state.router = data.router || state.router;

@@ -24,3 +24,28 @@ vpn_ui_start_legacy() {
   stop >/dev/null 2>&1 || true
   return 1
 }
+
+# A restart may remove the interception rules and policy route before adding
+# them back. Block IPv4 forwarding from the intercepted interfaces throughout
+# that window. Traffic to the router itself still uses the input hook.
+vpn_ui_restart_transparent() (
+  umask 077
+  local runtime="${VPN_UI_ROOT_PREFIX:-}/var/run" guard=premier_xray_restart
+  mkdir -p "$runtime" || return 1
+  exec 9>"$runtime/premier-xray-restart.lock" || return 1
+  flock -x 9 || return 1
+
+  {
+    # A failed restart can leave the guard armed. Replace it atomically.
+    if nft list table inet "$guard" >/dev/null 2>&1; then
+      printf 'delete table inet %s\n' "$guard"
+    fi
+    printf 'add table inet %s\n' "$guard"
+    printf 'add chain inet %s block_forward { type filter hook forward priority -300; policy accept; }\n' "$guard"
+    printf 'add rule inet %s block_forward meta nfproto ipv4 iifname { "br-lan", "tailscale0" } counter drop\n' "$guard"
+  } | nft -f - || return 1
+
+  # Retain the guard on any failure. A successful retry removes it.
+  stop && start && running || return 1
+  nft delete table inet "$guard"
+)

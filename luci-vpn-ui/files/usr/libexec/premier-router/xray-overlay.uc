@@ -45,6 +45,42 @@ function eligible_rule(rule, key) {
 	return true;
 }
 
+const stream_fields = [
+	'network', 'security', 'realitySettings', 'tlsSettings', 'tcpSettings',
+	'rawSettings', 'xhttpSettings', 'wsSettings'
+];
+
+function supported_stream(stream) {
+	let network = stream?.network;
+	let security = stream?.security;
+
+	if (security == 'reality' && type(stream.realitySettings) != 'object')
+		return false;
+	if (security == 'tls' && type(stream.tlsSettings) != 'object')
+		return false;
+	if (network == 'tcp' || network == 'raw')
+		return security == 'reality';
+	if (network == 'ws')
+		return security == 'tls' && type(stream.wsSettings) == 'object';
+	if (network == 'xhttp')
+		return (security == 'reality' && stream.xhttpSettings?.mode == 'stream-one') ||
+		       (security == 'tls' && stream.xhttpSettings?.mode == 'packet-up');
+
+	return false;
+}
+
+function single_vless_server(outbound) {
+	let vnext = outbound?.settings?.vnext;
+	let users = type(vnext) == 'array' && length(vnext) == 1 ? vnext[0]?.users : null;
+
+	if (outbound?.protocol != 'vless' || type(vnext) != 'array' || length(vnext) != 1 ||
+	    type(vnext[0]) != 'object' || type(users) != 'array' || length(users) != 1 ||
+	    type(users[0]) != 'object' || !supported_stream(outbound.streamSettings))
+		fail('proxy VLESS outbound is outside the supported single-server transport layout');
+
+	return vnext[0];
+}
+
 function inspect_proxy(config) {
 	let outbounds = config?.outbounds;
 	let matches = [];
@@ -62,19 +98,38 @@ function inspect_proxy(config) {
 	if (length(matches) != 1)
 		fail(sprintf('expected exactly one proxy VLESS outbound, found %d', length(matches)));
 
-	let index = matches[0];
-	let outbound = outbounds[index];
-	let vnext = outbound?.settings?.vnext;
-	let users = type(vnext) == 'array' && length(vnext) == 1 ? vnext[0]?.users : null;
-	let reality = outbound?.streamSettings?.realitySettings;
+	single_vless_server(outbounds[matches[0]]);
+	return matches[0];
+}
 
-	if (type(vnext) != 'array' || length(vnext) != 1 ||
-	    type(vnext[0]) != 'object' || type(users) != 'array' || length(users) != 1 ||
-	    type(users[0]) != 'object' || outbound?.streamSettings?.network != 'tcp' ||
-	    outbound?.streamSettings?.security != 'reality' || type(reality) != 'object')
-		fail('proxy VLESS outbound is outside the supported single-server Reality TCP layout');
+function read_profile(outbound) {
+	let server = single_vless_server(outbound);
+	let user = server.users[0];
+	let stream = outbound.streamSettings;
+	let security = stream[stream.security + 'Settings'];
+	let transport = stream[stream.network + 'Settings'];
 
-	return index;
+	if (user.encryption != 'none')
+		fail('unsupported encryption for current VLESS profile');
+	if (stream.security == 'tls' && (security.allowInsecure || security.verifyPeerCertByName ||
+	    (security.pinnedPeerCertificateChainSha256 &&
+	     (!security.pinnedPeerCertSha256 || length(security.pinnedPeerCertificateChainSha256) != 1 ||
+	      security.pinnedPeerCertificateChainSha256[0] != 'requires-pcs')) ||
+	    security.pinnedPeerCertificatePublicKeySha256 ||
+	    security.serverNameToVerify))
+		fail('unsupported TLS verification settings for current VLESS profile');
+	if (security.alpn != null && !is_string_array(security.alpn))
+		fail('invalid ALPN for current VLESS profile');
+
+	return {
+		HOST: server.address, PORT: server.port, UUID: user.id, FLOW: user.flow || '',
+		NETWORK: stream.network == 'raw' ? 'tcp' : stream.network, SECURITY: stream.security,
+		PUBLIC_KEY: security.password || security.publicKey || '', SHORT_ID: security.shortId || '',
+		SNI: security.serverName || '', FINGERPRINT: security.fingerprint || '', SPIDERX: security.spiderX || '',
+		PATH: transport?.path || '', HTTP_HOST: transport?.host || transport?.headers?.Host || '',
+		XHTTP_MODE: stream.xhttpSettings?.mode || '',
+		ALPN: join(',', security.alpn || []), CERT_PIN: security.pinnedPeerCertSha256 || ''
+	};
 }
 
 function inspect(config) {
@@ -106,7 +161,8 @@ function inspect(config) {
 
 	return {
 		ok: true,
-		capability: 'single-server-reality-tcp-v1',
+		capability: config.outbounds[outbound_index].streamSettings.network == 'tcp'
+			? 'single-server-reality-tcp-v1' : 'single-server-vless-v1',
 		proxy_outbound_index: outbound_index,
 		domain_rule_index: domains[0],
 		ip_rule_index: ips[0],
@@ -118,17 +174,14 @@ function inspect(config) {
 
 function load_profile(path) {
 	let profile = load_json(path);
-	let required = [
-		'address', 'uuid', 'server_name', 'fingerprint', 'public_key',
-		'short_id', 'spider_x', 'old_vps_ip', 'new_vps_ip'
-	];
+	let server = single_vless_server(profile?.outbound);
 
-	for (let key in required)
-		if (type(profile[key]) != 'string' || !length(profile[key]))
-			fail('adopted profile input is missing a required string');
-	if (type(profile.flow) != 'string' || type(profile.port) != 'int' ||
-	    profile.port < 1 || profile.port > 65535)
-		fail('adopted profile input has an invalid flow or port');
+	if (type(server.address) != 'string' || !length(server.address) ||
+	    type(server.users[0].id) != 'string' || !length(server.users[0].id) ||
+	    type(server.port) != 'int' || server.port < 1 || server.port > 65535 ||
+	    type(profile.old_vps_ip) != 'string' || !length(profile.old_vps_ip) ||
+	    type(profile.new_vps_ip) != 'string' || !length(profile.new_vps_ip))
+		fail('invalid adopted VLESS profile input');
 
 	return profile;
 }
@@ -138,51 +191,67 @@ function patch_profile(candidate, details, profile) {
 	let outbound = candidate.outbounds[outbound_index];
 	let server = outbound.settings.vnext[0];
 	let user = server.users[0];
-	let reality = outbound.streamSettings.realitySettings;
+	let stream = outbound.streamSettings;
+	let wanted = profile.outbound;
+	let wanted_server = wanted.settings.vnext[0];
+	let wanted_stream = wanted.streamSettings;
 	let endpoint_match = profile.old_vps_ip + '/32';
 	let replacement = profile.new_vps_ip + '/32';
-	let endpoint_count = 0;
 	let endpoint_rule = -1;
-	let endpoint_item = -1;
 
 	for (let i = 0; i < length(candidate.routing.rules); i++) {
 		let rule = candidate.routing.rules[i];
-		if (i == details.ip_rule_index || type(rule) != 'object' ||
-		    rule.outboundTag != 'direct' || type(rule.ip) != 'array')
+		if (rule?.ruleTag != 'premier-router-endpoint')
 			continue;
-		for (let j = 0; j < length(rule.ip); j++) {
-			if (rule.ip[j] == endpoint_match) {
-				endpoint_count++;
-				endpoint_rule = i;
-				endpoint_item = j;
-			}
-		}
+		if (endpoint_rule >= 0 || rule.type != 'field' || rule.outboundTag != 'direct' ||
+		    type(rule.ip) != 'array' || length(rule.ip) != 1 || rule.ip[0] != endpoint_match ||
+		    length(keys(rule)) != 4)
+			fail('invalid or ambiguous owner-declared Premier endpoint bypass');
+		endpoint_rule = i;
 	}
 
-	if (endpoint_count != 1)
-		fail(sprintf('expected exactly one isolated current endpoint bypass, found %d', endpoint_count));
+	if (endpoint_match != replacement && endpoint_rule < 0)
+		fail('adopted endpoint change requires an owner-declared premier-router-endpoint bypass');
 
-	server.address = profile.address;
-	server.port = profile.port;
-	user.id = profile.uuid;
+	server.address = wanted_server.address;
+	server.port = wanted_server.port;
+	user.id = wanted_server.users[0].id;
 	user.encryption = 'none';
-	if (length(profile.flow))
-		user.flow = profile.flow;
+	if (length(wanted_server.users[0].flow))
+		user.flow = wanted_server.users[0].flow;
 	else
 		delete user.flow;
-	outbound.streamSettings.network = 'tcp';
-	outbound.streamSettings.security = 'reality';
-	reality.serverName = profile.server_name;
-	reality.fingerprint = profile.fingerprint;
-	reality.publicKey = profile.public_key;
-	reality.shortId = profile.short_id;
-	reality.spiderX = profile.spider_x;
-	candidate.routing.rules[endpoint_rule].ip[endpoint_item] = replacement;
+
+	// Preserve existing RAW transport options when selecting another TCP profile.
+	if (wanted_stream.network == 'tcp' && (stream.network == 'tcp' || stream.network == 'raw')) {
+		wanted_stream.network = stream.network;
+		if (exists(stream, 'tcpSettings'))
+			wanted_stream.tcpSettings = stream.tcpSettings;
+		else
+			delete wanted_stream.tcpSettings;
+		if (exists(stream, 'rawSettings'))
+			wanted_stream.rawSettings = stream.rawSettings;
+	}
+	if (stream.security == 'reality' && wanted_stream.security == 'reality') {
+		let reality = stream.realitySettings;
+		for (let key in wanted_stream.realitySettings)
+			reality[key] = wanted_stream.realitySettings[key];
+		// Xray can prefer this alias over publicKey.
+		delete reality.password;
+		wanted_stream.realitySettings = reality;
+	}
+	for (let key in stream_fields) {
+		if (exists(wanted_stream, key))
+			stream[key] = wanted_stream[key];
+		else
+			delete stream[key];
+	}
+	if (endpoint_rule >= 0)
+		candidate.routing.rules[endpoint_rule].ip[0] = replacement;
 
 	return {
 		outbound_index: outbound_index,
-		endpoint_rule_index: endpoint_rule,
-		endpoint_item_index: endpoint_item
+		endpoint_rule_index: endpoint_rule
 	};
 }
 
@@ -231,13 +300,17 @@ function deep_equal_except(a, b, path, excluded) {
 		let acount = 0;
 		let bcount = 0;
 		for (let key in a) {
+			let child_path = path + '.' + key;
+			if (exists(excluded, child_path))
+				continue;
 			acount++;
 			if (!exists(b, key) ||
-			    !deep_equal_except(a[key], b[key], path + '.' + key, excluded))
+			    !deep_equal_except(a[key], b[key], child_path, excluded))
 				return false;
 		}
 		for (let key in b)
-			bcount++;
+			if (!exists(excluded, path + '.' + key))
+				bcount++;
 		return acount == bcount;
 	}
 
@@ -248,9 +321,14 @@ let command = ARGV[0];
 let config_path = ARGV[1];
 
 if (!command || !config_path)
-	fail('usage: xray-overlay.uc inspect|extract|patch CONFIG ...');
+	fail('usage: xray-overlay.uc inspect|read-profile|extract|patch CONFIG ...');
 
 let source = load_json(config_path);
+if (command == 'read-profile') {
+	print(read_profile(source.outbounds[inspect_proxy(source)]), '\n');
+	exit(0);
+}
+
 let details = inspect(source);
 
 if (command == 'inspect') {
@@ -298,10 +376,10 @@ if (command == 'patch' || command == 'patch-profile') {
 		excluded[sprintf('$.outbounds[%d].settings.vnext[0].address', profile_details.outbound_index)] = true;
 		excluded[sprintf('$.outbounds[%d].settings.vnext[0].port', profile_details.outbound_index)] = true;
 		excluded[sprintf('$.outbounds[%d].settings.vnext[0].users[0]', profile_details.outbound_index)] = true;
-		excluded[sprintf('$.outbounds[%d].streamSettings.network', profile_details.outbound_index)] = true;
-		excluded[sprintf('$.outbounds[%d].streamSettings.security', profile_details.outbound_index)] = true;
-		excluded[sprintf('$.outbounds[%d].streamSettings.realitySettings', profile_details.outbound_index)] = true;
-		excluded[sprintf('$.routing.rules[%d].ip', profile_details.endpoint_rule_index)] = true;
+		for (let key in stream_fields)
+			excluded[sprintf('$.outbounds[%d].streamSettings.%s', profile_details.outbound_index, key)] = true;
+		if (profile_details.endpoint_rule_index >= 0)
+			excluded[sprintf('$.routing.rules[%d].ip[0]', profile_details.endpoint_rule_index)] = true;
 	}
 	if (!deep_equal_except(source, candidate, '$', excluded))
 		fail('non-managed Xray JSON semantics changed');

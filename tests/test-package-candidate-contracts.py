@@ -96,8 +96,8 @@ class PackageContractTests(unittest.TestCase):
             with self.subTest(status=status), self.assertRaises(ValueError):
                 self.verify()
 
-    def release_fixture(self):
-        identity = self.verify()
+    def release_fixture(self, identity=None):
+        identity = identity or self.verify()
         release = Path(self.temp.name) / 'release'
         release.mkdir()
         packages = []
@@ -109,8 +109,8 @@ class PackageContractTests(unittest.TestCase):
                                  sha256=hashlib.sha256(data).hexdigest()))
         manifest = dict(app_version=identity['app_version'], package_version=identity['package_version'],
                         signing_key_id=contract.KEY_ID, signing_key_fingerprint=contract.FINGERPRINT,
-                        source_commit=self.sha, source_dirty=False, channel='candidate', images=[],
-                        release_tag='vpn-panel-v0.7.11-rc.24', packages=packages)
+                        source_commit=self.sha, source_dirty=False, channel=identity['channel'], images=[],
+                        release_tag='vpn-panel-v' + identity['app_version'], packages=packages)
         provenance = dict(manifest, derived_images=[])
         (release / 'router-release-manifest.json').write_text(json.dumps(manifest))
         (release / 'release-provenance.json').write_text(json.dumps(provenance))
@@ -134,7 +134,38 @@ class PackageContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'checksum'):
             contract.verify_package_only(release, identity)
         p.unlink()
-        with self.assertRaisesRegex(ValueError, 'three expected'):
+        with self.assertRaisesRegex(ValueError, 'expected application and dependency IPKs'):
+            contract.verify_package_only(release, identity)
+
+    def test_stable_0712_requires_both_signed_xray_pairs(self):
+        for name, value in [('VERSION', '0.7.12'), ('PACKAGE_VERSION', '0.7.12-1'),
+                            ('files/usr/share/vpn-ui/version', '0.7.12')]:
+            (self.root / 'luci-vpn-ui' / name).write_text(value + '\n')
+        self.commit()
+        identity = self.verify('0.7.12', '0.7.12-1', 'stable')
+        release, _, manifest, _ = self.release_fixture(identity)
+        manifest.update(supported_targets=['x86/64', 'mediatek/filogic'],
+                        supported_openwrt={'min': '24.10.5', 'max': '24.10.8'},
+                        transitions=[{'source_version': '0.7.11',
+                                      'source_protocol': 2, 'mode': 'package-v2'}])
+        (release / 'router-release-manifest.json').write_text(json.dumps(manifest))
+        dependencies = ['apply-xray-dependency.sh', 'xray-dependency.json',
+                        'xray-dependency.json.sig']
+        for arch in ('x86_64', 'aarch64_cortex-a53'):
+            dependencies.extend(f'xray-core_{version}_{arch}.ipk'
+                                for version in ('25.1.30-r1', '26.11.9-r1'))
+        for filename in dependencies:
+            (release / filename).write_text('FAKE CONTRACT FIXTURE\n')
+        self.assertEqual(len(contract.verify_package_only(release, identity)), 3)
+        for filename in dependencies:
+            path = release / filename
+            data = path.read_bytes()
+            path.unlink()
+            with self.subTest(filename=filename), self.assertRaisesRegex(ValueError, 'missing Xray'):
+                contract.verify_package_only(release, identity)
+            path.write_bytes(data)
+        (release / 'xray-core_unexpected.ipk').write_text('FAKE CONTRACT FIXTURE\n')
+        with self.assertRaisesRegex(ValueError, 'expected application and dependency IPKs'):
             contract.verify_package_only(release, identity)
 
     def test_metadata_cannot_change_scope_or_source(self):

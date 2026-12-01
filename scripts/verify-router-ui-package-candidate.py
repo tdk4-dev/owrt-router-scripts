@@ -15,6 +15,9 @@ FINGERPRINT = "d055711acf1d9a5b"
 TUPLES = {
     ("0.7.11-rc.24", "0.7.11~rc24-1", "candidate"),
     ("0.7.11", "0.7.11-1", "stable"),
+    ("0.7.12", "0.7.12-1", "stable"),
+    ("0.7.12-rc.1", "0.7.12~rc1-1", "candidate"),
+    ("0.7.12-rc.2", "0.7.12~rc2-1", "candidate"),
 }
 PACKAGE_ONLY_ASSETS = frozenset("""
 router-release-manifest.json router-release-manifest.json.sig
@@ -76,9 +79,17 @@ def verify_package_only(release, identity):
     files = list(release.iterdir())
     require(all(p.is_file() and not p.is_symlink() for p in files), "release must contain only flat regular files")
     expected = {f"{name}_{identity['package_version']}_all.ipk" for name in PACKAGES}
-    require({p.name for p in files if p.suffix == ".ipk"} == expected,
-            "release must contain exactly the three expected IPKs")
-    allowed = PACKAGE_ONLY_ASSETS | expected | {
+    dependency_assets = set()
+    if identity["app_version"] == "0.7.12":
+        dependency_assets = {"apply-xray-dependency.sh", "xray-dependency.json", "xray-dependency.json.sig"}
+        for arch in ("x86_64", "aarch64_cortex-a53"):
+            for version in ("25.1.30-r1", "26.11.9-r1"):
+                dependency_assets.add(f"xray-core_{version}_{arch}.ipk")
+    require(dependency_assets <= {p.name for p in files}, "missing Xray dependency asset")
+    expected_ipks = expected | {name for name in dependency_assets if name.endswith(".ipk")}
+    require({p.name for p in files if p.suffix == ".ipk"} == expected_ipks,
+            "release must contain only the expected application and dependency IPKs")
+    allowed = PACKAGE_ONLY_ASSETS | expected | dependency_assets | {
         f"{identity['channel']}-channel.json", f"{identity['channel']}-channel.json.sig",
         f"premier-router-opkg-feed-{identity['app_version']}.tar.gz",
         KEY_ID + ".pub", KEY_ID + ".fingerprint"}
@@ -93,6 +104,12 @@ def verify_package_only(release, identity):
             require(document.get(field) == identity[field], "artifact identity mismatch: " + field)
         require(document.get("source_commit") == identity["source_sha"] and
                 document.get("source_dirty") is False, "artifact source mismatch")
+    if identity["app_version"] == "0.7.12":
+        require(manifest.get("supported_targets") == ["x86/64", "mediatek/filogic"] and
+                manifest.get("supported_openwrt") == {"min": "24.10.5", "max": "24.10.8"} and
+                manifest.get("transitions") == [{"source_version": "0.7.11",
+                                                 "source_protocol": 2, "mode": "package-v2"}],
+                "0.7.12 patch scope mismatch")
     require(manifest.get("channel") == identity["channel"], "artifact channel mismatch")
     require(manifest.get("release_tag") == "vpn-panel-v" + identity["app_version"],
             "artifact tag identity mismatch")
