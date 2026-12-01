@@ -397,6 +397,7 @@ attach_guarded_rollback_entrypoint() {
     rm -f "$tmp"
     return 1
   }
+  preserve_source_cron=1
 }
 EOF
   fi
@@ -449,6 +450,7 @@ transparent_init_migrate "$root_prefix/etc/init.d/xray-transparent" "$TRANSPAREN
 cleanup_conffile_marker
 trap - EXIT HUP INT TERM
 
+preserve_source_cron=0
 if [ -z "$root_prefix" ] && command -v attach_guarded_rollback_entrypoint >/dev/null; then
   attach_guarded_rollback_entrypoint || exit 1
 fi
@@ -461,7 +463,7 @@ VPN_UI_ROOT_PREFIX="$root_prefix" \
     >/dev/null 2>&1 ||
   logger -t premier-router 'Installed package metadata update failed' || true
 
-if [ "${PREMIER_ROUTER_PRESERVE_CRON:-0}" = 1 ]; then
+if [ "${PREMIER_ROUTER_PRESERVE_CRON:-0}" = 1 ] || [ "$preserve_source_cron" = 1 ]; then
   "$root_prefix/etc/init.d/premier-router-update-recovery" enable
   exit 0
 fi

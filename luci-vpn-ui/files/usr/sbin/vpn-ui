@@ -556,6 +556,11 @@ reconcile_install_guard() {
   [ -r "$lib" ] || return 0
   . "$lib"
   detect_xray_paths
+  # The published updater verifies its original cron preimage. Migrate
+  # scheduled output only after its update journal reaches a terminal state.
+  if grep -Eq '/tmp/vpn-ui-auto(-update)?[.]log' "${ROOT_PREFIX}/etc/crontabs/root" 2>/dev/null; then
+    "${ROOT_PREFIX}/usr/sbin/vpn-ui-update" configure-cron || return 1
+  fi
   upgrade_generated_proxy_policy || return 1
   vpn_guard_active install || return 0
   service_running "$XRAY_SERVICE" && transparent_running || return 1
@@ -2307,7 +2312,7 @@ $(render_vless_outbound),
           "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
           "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16",
           "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4", "$LAN_IP/32",
-          "::/128", "::1/128", "::ffff:0:0/96", "fc00::/7", "fe80::/10", "ff00::/8"
+          "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8"
         ],
         "outboundTag": "block"
       },
