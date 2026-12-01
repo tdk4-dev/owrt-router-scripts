@@ -2205,20 +2205,42 @@ rollback_guard_start() {
   [ -n "$ROOT_PREFIX" ] && [ "${PREMIER_ROUTER_HOST_TEST:-0}" = 1 ]
 }
 
-rollback_guard_finish() {
-  [ "$ROLLBACK_GUARD_ARMED" = true ] || return 0
-  if grep -Eq '^xray-transparent (true|false) true$' "$TXN_DIR/rollback/services"; then
+rollback_interception_ready() {
+  service_is_running xray-transparent &&
     [ "$(nft list chain inet xray_transparent tproxy_prerouting 2>/dev/null |
       grep -c 'tproxy.*:12345')" -ge 2 ] &&
-      nft list chain inet xray_transparent dns_prerouting 2>/dev/null |
-        grep -q 'redirect to :53' &&
-      { service_is_running xray || service_is_running xray-exit-st; } || return 1
-  fi
-  vpn_guard_clear install && vpn_guard_clear rollback
+    nft list chain inet xray_transparent dns_prerouting 2>/dev/null |
+      grep -q 'redirect to :53' &&
+    { service_is_running xray || service_is_running xray-exit-st; }
 }
 
-# A rollback can restore the old updater before its journal reaches a terminal
-# state. OpenWrt runs this owned continuation before the old package's S05 hook.
+rollback_interception_wait() {
+  local attempts=1
+  while ! rollback_interception_ready; do
+    [ "$attempts" -lt 20 ] || return 1
+    sleep 1
+    attempts=$((attempts + 1))
+  done
+}
+
+rollback_guard_finish() {
+  [ "$ROLLBACK_GUARD_ARMED" = true ] || return 0
+  if grep -Eq '^xray-transparent (true|false) true$' "$TXN_DIR/rollback/services" &&
+      ! rollback_interception_wait; then
+    set_error rollback interception_not_ready "restored VPN interception did not become ready; forwarding guard retained"
+    return 1
+  fi
+  if ! { vpn_guard_clear install && vpn_guard_clear rollback; }; then
+    set_error rollback forwarding_guard_cleanup_failed "restored services verified but forwarding guard cleanup failed"
+    return 1
+  fi
+}
+
+# OpenWrt runs S* sequentially. Resume after S19firewall has loaded the
+# persistent forward drop and S20network has started netifd, before the
+# published package's unpadded S5premier-router-update-recovery.
+ROLLBACK_BOOT_HOOK=/etc/rc.d/S49premier-router-rollback-resume
+
 rollback_boot_script() {
   cat <<EOF
 #!/bin/sh
@@ -2242,7 +2264,7 @@ EOF
 rollback_boot_register() (
   [ -z "$ROOT_PREFIX" ] || exit 0
   [ "$PERSIST_ROOT" = /root/premier-router-updates ] || exit 1
-  local hook=/etc/rc.d/S04premier-router-rollback-resume work
+  local hook="$ROLLBACK_BOOT_HOOK" work
   [ -d /etc/rc.d ] && [ ! -L /etc/rc.d ] &&
     regular_nonsymlink_file "$TXN_DIR/rollback.sh" || exit 1
   umask 077
@@ -2260,7 +2282,7 @@ rollback_boot_register() (
 
 rollback_boot_clear() {
   [ -z "$ROOT_PREFIX" ] || return 0
-  local hook=/etc/rc.d/S04premier-router-rollback-resume
+  local hook="$ROLLBACK_BOOT_HOOK"
   if [ -e "$hook" ] || [ -L "$hook" ]; then
     regular_nonsymlink_file "$hook" &&
       [ "$(rollback_boot_script)" = "$(cat "$hook")" ] && rm "$hook" || return 1
@@ -2348,7 +2370,6 @@ rollback_transaction() {
   fi
   rollback_guard_finish || {
     J_ROLLBACK_STATUS=failed
-    set_error rollback forwarding_guard_cleanup_failed "restored services verified but forwarding guard cleanup failed"
     set_state recovery_required
     return 1
   }

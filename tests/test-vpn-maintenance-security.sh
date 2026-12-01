@@ -108,6 +108,10 @@ sh "$work/resume" stop
 grep -Fxq 'transaction=20261201T120000Z-0000000000000001' "$work/resume"
 grep -Fq 'exec /bin/sh "$resume"' "$work/resume"
 grep -Fq 'rollback_pending|rolling_back|rolled_back' "$work/resume"
+boot_order="$(printf '%s\n' S5premier-router-update-recovery S50uhttpd S20network S19firewall \
+  "${ROLLBACK_BOOT_HOOK##*/}" | LC_ALL=C sort)"
+[ "$boot_order" = "$(printf '%s\n' S19firewall S20network "${ROLLBACK_BOOT_HOOK##*/}" \
+  S50uhttpd S5premier-router-update-recovery)" ]
 printf '%s\n' 'Rollback boot continuation pins the active transaction and dispatches the retained supervisor'
 
 . "$root/luci-vpn-ui/files/usr/libexec/premier-router/maintenance-guard.sh"

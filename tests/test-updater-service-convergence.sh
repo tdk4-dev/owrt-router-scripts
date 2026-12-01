@@ -62,3 +62,56 @@ chmod 755 "$FAKE_ROOT/etc/init.d/uhttpd"
 ! VPN_UI_SERVICE_MATCH_ATTEMPTS=2 services_match_wait
 
 printf '%s\n' 'Updater rollback service convergence and bounded-timeout checks passed'
+
+# The boot-time process and policy route can appear before nft rules converge.
+printf '%s\n' 'xray-transparent true true' > "$TXN_DIR/rollback/services"
+ROLLBACK_GUARD_ARMED=true
+attempt=0
+dns_ready_after=3
+cleared=''
+guard_error=''
+service_is_running() {
+  case "$1" in
+    xray-transparent) [ "$attempt" -ge 1 ] ;;
+    xray) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+nft() {
+  case "$*" in
+    'list chain inet xray_transparent tproxy_prerouting')
+      [ "$attempt" -ge 2 ] || return 1
+      printf '%s\n' 'ip protocol tcp tproxy ip to :12345' 'ip protocol udp tproxy ip to :12345'
+      ;;
+    'list chain inet xray_transparent dns_prerouting')
+      [ "$attempt" -ge "$dns_ready_after" ] || return 1
+      printf '%s\n' 'udp dport 53 redirect to :53'
+      ;;
+    *) return 1 ;;
+  esac
+}
+sleep() {
+  [ "$1" = 1 ] && [ -z "$cleared" ] || exit 1
+  attempt=$((attempt + 1))
+}
+vpn_guard_clear() {
+  cleared="$cleared $1"
+}
+set_error() {
+  guard_error="$2"
+}
+
+rollback_guard_finish
+[ "$attempt" = 3 ]
+[ "$cleared" = ' install rollback' ]
+[ -z "$guard_error" ]
+
+attempt=0
+dns_ready_after=30
+cleared=''
+if rollback_guard_finish; then exit 1; fi
+[ "$attempt" = 19 ]
+[ -z "$cleared" ]
+[ "$guard_error" = interception_not_ready ]
+
+printf '%s\n' 'Rollback retains the guard until the transparent route, packet interception, DNS redirect and Xray are ready'
