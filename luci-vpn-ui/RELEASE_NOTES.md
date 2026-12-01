@@ -11,6 +11,14 @@ mediatek/filogic.
 - A cold HTTPS check measures the selected profile without restarting the
   active proxy. IPv4 forwarding stays guarded across a failed TProxy restart.
 
+- Native SOCKS and HTTP listeners use the router loopback. Their destination
+  rules block local/private literals and local names. The transparent IPv4
+  routing rules are separate.
+- Adopted profile switches across endpoints require a dedicated owner-declared
+  direct rule with `ruleTag` set to `premier-router-endpoint`, `type` set to
+  `field`, and exactly the current endpoint IPv4 /32 in `ip`. Confirm the
+  updated adoption configuration in LuCI. Other owner rules are preserved.
+
 ## Installation and recovery
 
 The published 0.7.11 updater supports the three application IPKs only. This

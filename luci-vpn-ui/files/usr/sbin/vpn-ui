@@ -527,12 +527,37 @@ clear_restart_guard() {
   fi
 }
 
+upgrade_generated_proxy_policy() {
+  local actual selected
+  [ "$XRAY_CONFIG" = "$NATIVE_XRAY_CONFIG" ] && [ ! -e "$OWNERSHIP_STATE" ] || return 0
+  actual="$(host_path "$NATIVE_XRAY_CONFIG")" || return 1
+  [ -f "$actual" ] && [ ! -L "$actual" ] || return 0
+  # Only migrate the known native generator. An adopted or custom config
+  # continues to be managed at its existing ownership boundary.
+  [ "$(json_value "$actual" '@.inbounds[0].tag' '.inbounds[0].tag')" = socks-in ] &&
+    [ "$(json_value "$actual" '@.inbounds[0].port' '.inbounds[0].port')" = 11808 ] &&
+    [ "$(json_value "$actual" '@.inbounds[0].settings.auth' '.inbounds[0].settings.auth')" = noauth ] &&
+    [ "$(json_value "$actual" '@.inbounds[1].tag' '.inbounds[1].tag')" = http-in ] &&
+    [ "$(json_value "$actual" '@.inbounds[1].port' '.inbounds[1].port')" = 11809 ] &&
+    [ "$(json_value "$actual" '@.inbounds[2].tag' '.inbounds[2].tag')" = transparent-in ] &&
+    [ "$(json_value "$actual" '@.outbounds[0].tag' '.outbounds[0].tag')" = proxy ] || return 0
+  if [ "$(json_value "$actual" '@.inbounds[0].listen' '.inbounds[0].listen')" = 127.0.0.1 ] &&
+    [ "$(json_value "$actual" '@.inbounds[1].listen' '.inbounds[1].listen')" = 127.0.0.1 ] &&
+    [ "$(json_value "$actual" '@.routing.rules[0].outboundTag' '.routing.rules[0].outboundTag')" = block ]; then
+    return 0
+  fi
+  selected="$(cat "$SELECTED_FILE" 2>/dev/null || true)"
+  valid_config_id "$selected" || return 1
+  render_and_apply "$selected" "$DOMAINS_FILE" "$IPS_FILE" 0
+}
+
 reconcile_install_guard() {
   local lib="${ROOT_PREFIX}/usr/libexec/premier-router/maintenance-guard.sh"
   [ -r "$lib" ] || return 0
   . "$lib"
-  vpn_guard_active install || return 0
   detect_xray_paths
+  upgrade_generated_proxy_policy || return 1
+  vpn_guard_active install || return 0
   service_running "$XRAY_SERVICE" && transparent_running || return 1
   vpn_guard_clear install
 }
@@ -4431,6 +4456,8 @@ cmd_xray() {
   require_managed_ownership
   case "$mode" in
     on|enable|enabled)
+      detect_xray_paths
+      upgrade_generated_proxy_policy || die_json "could not apply the native explicit-proxy policy"
       start_xray_services
       clear_restart_guard || die_json "could not reconcile the restart guard"
       if [ -r "${ROOT_PREFIX}/usr/libexec/premier-router/maintenance-guard.sh" ]; then
