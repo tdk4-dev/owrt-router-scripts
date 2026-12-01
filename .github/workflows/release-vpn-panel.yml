@@ -93,14 +93,13 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" > "$RUNNER_TEMP/preparation-run.json"
           jq -e --arg source "$SOURCE_SHA" '
             .event == "workflow_dispatch" and .status == "completed" and
-            .conclusion == "success" and .head_sha == $source and
-            .path == ".github/workflows/validate-router-ui-candidate.yml"
+            .conclusion == "success" and .head_sha == $source and .head_branch == "main" and
+            .path == ".github/workflows/sign-router-ui-release.yml"
           ' "$RUNNER_TEMP/preparation-run.json" >/dev/null
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100" > "$RUNNER_TEMP/preparation-jobs.json"
           jq -e '.jobs as $jobs |
             (.total_count == ($jobs | length)) and
-            all(["validate-inputs", "canonical-ipks-a", "canonical-ipks-b",
-                 "compare-packages", "sign-and-stage"][];
+            all(["verify-main-input", "sign-and-stage"][];
               . as $name | any($jobs[]; .name == $name and .conclusion == "success"))
           ' "$RUNNER_TEMP/preparation-jobs.json" >/dev/null
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/prepared.zip"
@@ -168,7 +167,9 @@ jobs:
             .source_sha == $source and .source_tree == $tree and .workflow_sha == $source and
             .repository == $repository and .run_id == ($run[0].id | tostring) and
             .run_attempt == ($run[0].run_attempt | tostring) and
-            (.workflow_ref | startswith($repository + "/.github/workflows/validate-router-ui-candidate.yml@"))
+            .workflow_ref == ($repository + "/.github/workflows/sign-router-ui-release.yml@refs/heads/main") and
+            (.unsigned_artifact_id | test("^[1-9][0-9]*$")) and
+            (.unsigned_artifact_sha256 | test("^[0-9a-f]{64}$"))
           ' "$RUNNER_TEMP/prepared/workflow-provenance.json" >/dev/null
           jq -e '.operator_attested == true and
             (.custody_record_sha256 | test("^[0-9a-f]{64}$"))' \

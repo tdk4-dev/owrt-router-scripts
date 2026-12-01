@@ -1,4 +1,4 @@
-name: Prepare Router UI package-only candidate
+name: Build unsigned Router UI package candidate
 
 on:
   workflow_dispatch:
@@ -23,15 +23,6 @@ on:
         default: stable
         type: choice
         options: [candidate, stable]
-      custody_confirmed:
-        description: Operator confirms two verified encrypted backups and recovery proof exist
-        required: true
-        default: false
-        type: boolean
-      custody_record_sha256:
-        description: SHA-256 of the private operator custody record (never its contents or location)
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -52,12 +43,10 @@ jobs:
   validate-inputs:
     runs-on: ubuntu-24.04
     steps:
-      - name: Require exact identity and completed custody before any build
+      - name: Require exact source and workflow identity before building
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
           WORKFLOW_SHA: ${{ github.sha }}
-          CUSTODY_CONFIRMED: ${{ inputs.custody_confirmed }}
-          CUSTODY_RECORD_SHA256: ${{ inputs.custody_record_sha256 }}
         run: |
           set -eu
           printf '%s' "$SOURCE_SHA" | grep -Eq '^[0-9a-f]{40}$'
@@ -66,8 +55,6 @@ jobs:
             0.7.11-rc.24:0.7.11~rc24-1:candidate|0.7.11:0.7.11-1:stable|0.7.12:0.7.12-1:stable) ;;
             *) echo 'Unsupported expected package-candidate identity' >&2; exit 1 ;;
           esac
-          test "$CUSTODY_CONFIRMED" = true
-          printf '%s' "$CUSTODY_RECORD_SHA256" | grep -Eq '^[0-9a-f]{64}$'
 
   source-preflight:
     needs: validate-inputs
@@ -85,10 +72,11 @@ jobs:
         side: [a, b]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ inputs.source_sha }}
           fetch-depth: 0
+          persist-credentials: false
       - name: Verify independent clean checkout identity
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
@@ -131,7 +119,7 @@ jobs:
               usign_source_commit:$signer_commit,
               feed_inputs:"Repository-generated feed containing exactly the three project IPKs; no external feed or SDK"}' \
             > "$RUNNER_TEMP/artifacts/build-inputs.json"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: package-build-${{ matrix.side }}-${{ inputs.source_sha }}
           path: ${{ runner.temp }}/artifacts/
@@ -142,11 +130,11 @@ jobs:
     needs: [source-preflight, canonical-ipks]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: package-build-a-${{ inputs.source_sha }}
           path: ${{ runner.temp }}/a
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: package-build-b-${{ inputs.source_sha }}
           path: ${{ runner.temp }}/b
@@ -172,92 +160,9 @@ jobs:
             '{source_sha:$source,source_tree:$tree,independent_checkouts:2,byte_identical:true,
               build_inputs_sha256:{a:$inputs_a,b:$inputs_b}}' \
             > "$RUNNER_TEMP/a/reproducibility.json"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: canonical-package-inputs-${{ inputs.source_sha }}
           path: ${{ runner.temp }}/a/
-          if-no-files-found: error
-          retention-days: 30
-
-  sign-and-stage:
-    needs: [source-preflight, compare-packages]
-    if: ${{ inputs.custody_confirmed && inputs.custody_record_sha256 != '' }}
-    runs-on: ubuntu-24.04
-    environment: router-ui-production-signing
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source_sha }}
-          fetch-depth: 0
-      - uses: actions/download-artifact@v4
-        with:
-          name: canonical-package-inputs-${{ inputs.source_sha }}
-          path: ${{ runner.temp }}/canonical
-      - name: Sign only retained canonical bytes with the derived production fingerprint
-        env:
-          RELEASE_SECRET_KEY_DATA: ${{ secrets.ROUTER_UI_USIGN_SECRET_KEY }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
-          SOURCE_TREE: ${{ needs.source-preflight.outputs.verified_tree }}
-          CUSTODY_RECORD_SHA256: ${{ inputs.custody_record_sha256 }}
-          USIGN_BIN: ${{ runner.temp }}/bin/usign
-          STRICT_RELEASE: '1'
-          REQUIRE_IMAGES: '0'
-          REQUIRE_MAIN_ANCESTRY: '0'
-        run: |
-          set -eu
-          set +x
-          umask 077
-          sudo apt-get update
-          sudo apt-get install -y jq cmake
-          USIGN_INSTALL_DIR="$RUNNER_TEMP/bin" ./scripts/install-ci-usign.sh
-          python3 scripts/verify-router-ui-package-candidate.py source \
-            --source-sha "$SOURCE_SHA" --source-tree "$SOURCE_TREE" \
-            --app-version "$APP_VERSION" --package-version "$PACKAGE_VERSION" \
-            --channel "$RELEASE_CHANNEL" >/dev/null
-          signing_dir="$(mktemp -d /dev/shm/router-ui-signing.XXXXXX)"
-          export ROUTER_UI_SIGNING_KEY="$signing_dir/signing-key.sec"
-          cleanup_secret() { rm -f "$ROUTER_UI_SIGNING_KEY"; rmdir "$signing_dir"; }
-          trap cleanup_secret EXIT
-          trap 'exit 129' HUP
-          trap 'exit 130' INT
-          trap 'exit 143' TERM
-          printf '%s\n' "$RELEASE_SECRET_KEY_DATA" > "$ROUTER_UI_SIGNING_KEY"
-          unset RELEASE_SECRET_KEY_DATA
-          chmod 600 "$ROUTER_UI_SIGNING_KEY"
-          export SOURCE_COMMIT="$SOURCE_SHA" EXPECTED_SOURCE_COMMIT="$SOURCE_SHA"
-          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
-          export IPK_DIR="$RUNNER_TEMP/canonical/ipk" FEED_DIR="$RUNNER_TEMP/canonical/feed"
-          export INSTALLED_SET_DIR="$RUNNER_TEMP/installed-set" OUT_DIR="$RUNNER_TEMP/installed-set"
-          export OUT_ROOT="$RUNNER_TEMP/empty-stage-root"
-          export RELEASE_DIR="$RUNNER_TEMP/prepared/release-v$APP_VERSION"
-          unset FACTORY_PRODUCT_VERSION
-          ./scripts/sign-opkg-feed.sh
-          ./scripts/stage-installed-package-set.sh
-          ./scripts/stage-router-release.sh
-          cleanup_secret
-          trap - EXIT HUP INT TERM
-          test ! -e "$ROUTER_UI_SIGNING_KEY" && test ! -e "$signing_dir"
-          python3 scripts/verify-router-ui-package-candidate.py artifacts \
-            --source-sha "$SOURCE_SHA" --source-tree "$SOURCE_TREE" \
-            --app-version "$APP_VERSION" --package-version "$PACKAGE_VERSION" \
-            --channel "$RELEASE_CHANNEL" --release-dir "$RELEASE_DIR" --usign-bin "$USIGN_BIN" \
-            > "$RUNNER_TEMP/prepared/package-candidate.json"
-          cp "$RUNNER_TEMP/canonical/reproducibility.json" "$RUNNER_TEMP/prepared/"
-          cp -R "$RUNNER_TEMP/canonical/build-provenance" "$RUNNER_TEMP/prepared/"
-          jq -n --arg source "$SOURCE_SHA" --arg tree "$SOURCE_TREE" \
-            --arg workflow_sha "$GITHUB_SHA" --arg workflow_ref "$GITHUB_WORKFLOW_REF" \
-            --arg repository "$GITHUB_REPOSITORY" --arg run_id "$GITHUB_RUN_ID" \
-            --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
-            '{source_sha:$source,source_tree:$tree,workflow_sha:$workflow_sha,
-              workflow_ref:$workflow_ref,repository:$repository,run_id:$run_id,run_attempt:$run_attempt}' \
-            > "$RUNNER_TEMP/prepared/workflow-provenance.json"
-          jq -n --arg record "$CUSTODY_RECORD_SHA256" \
-            '{operator_attested:true,custody_record_sha256:$record}' \
-            > "$RUNNER_TEMP/prepared/custody-attestation.json"
-          echo 'Private signed package preparation passed; VM and hardware qualification remain pending.' >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: prepared-router-ui-package-candidate-${{ inputs.source_sha }}
-          path: ${{ runner.temp }}/prepared/
           if-no-files-found: error
           retention-days: 30
