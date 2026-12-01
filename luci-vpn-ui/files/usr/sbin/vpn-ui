@@ -1812,11 +1812,28 @@ subscription_id_from_url() {
 }
 
 subscription_name_from_url() {
-  local value="$1"
-  value="${value#*://}"
-  value="${value%%/*}"
-  value="${value%%\?*}"
-  printf '%s' "$value"
+  local authority host rest port
+  case "$1" in https://*) authority="${1#https://}" ;; *) return 1 ;; esac
+  authority="${authority%%[/?#]*}"
+  authority="${authority##*@}"
+  case "$authority" in
+    '['*']'*)
+      host="${authority%%]*}]"
+      rest="${authority#"$host"}"
+      printf '%s\n' "$host" | LC_ALL=C grep -Eq '^\[[0-9A-Fa-f:.]+\]$' || return 1
+      ;;
+    *)
+      host="${authority%%:*}"
+      rest="${authority#"$host"}"
+      [ "${#host}" -le 253 ] &&
+        printf '%s\n' "$host" | LC_ALL=C grep -Eq '^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.?$' || return 1
+      ;;
+  esac
+  if [ -n "$rest" ]; then
+    port="${rest#:}"
+    [ "$rest" = ":$port" ] && printf '%s\n' "$port" | grep -Eq '^[0-9]{1,5}$' || return 1
+  fi
+  printf '%s' "${host%.}" | LC_ALL=C tr 'A-Z' 'a-z'
 }
 
 write_subscription_file() {
@@ -1847,71 +1864,61 @@ load_subscription_file() {
   # shellcheck disable=SC1090
   [ ! -L "$SUBSCRIPTION_DIR" ] && [ -f "$file" ] && [ ! -L "$file" ] || return 1
   valid_config_id "$(basename "$file" .conf)" || return 1
-  . "$file"
+  . "$file" || return 1
+  S_NAME="$(subscription_name_from_url "$S_URL")" || S_NAME='HTTPS subscription'
 }
 
 decode_base64_file() {
-  local src="$1"
-  local dst="$2"
-
-  awk '
-    BEGIN {
-      alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-      data = ""
-    }
-    {
-      gsub(/[ \t\r\n]/, "", $0)
-      gsub(/-/, "+", $0)
-      gsub(/_/, "/", $0)
-      data = data $0
-    }
-    END {
-      for (i = 1; i <= length(data); i += 4) {
-        c1 = substr(data, i, 1)
-        c2 = substr(data, i + 1, 1)
-        c3 = substr(data, i + 2, 1)
-        c4 = substr(data, i + 3, 1)
-        v1 = index(alphabet, c1) - 1
-        v2 = index(alphabet, c2) - 1
-        v3 = c3 == "=" || c3 == "" ? 0 : index(alphabet, c3) - 1
-        v4 = c4 == "=" || c4 == "" ? 0 : index(alphabet, c4) - 1
-        if (v1 < 0 || v2 < 0 || v3 < 0 || v4 < 0) exit 2
-        printf "%c", int(v1 * 4 + v2 / 16)
-        if (c3 != "=" && c3 != "") printf "%c", int((v2 % 16) * 16 + v3 / 4)
-        if (c4 != "=" && c4 != "") printf "%c", int((v3 % 4) * 64 + v4)
-      }
-    }
-  ' "$src" > "$dst"
+  local source="$1" output="$2" normalized="$RUNTIME_WORK/sub-base64"
+  local bytes
+  LC_ALL=C tr -d '[:space:]' < "$source" | tr '_-' '/+' > "$normalized" || return 1
+  bytes="$(wc -c < "$normalized")"
+  case "$((bytes % 4))" in
+    0) ;;
+    2) printf '==' >> "$normalized" ;;
+    3) printf '=' >> "$normalized" ;;
+    *) return 1 ;;
+  esac
+  base64 -d < "$normalized" > "$output"
 }
 
 fetch_subscription_links() {
-  local url="$1"
-  local out="$2"
-  local raw="$RUNTIME_WORK/sub-raw.$$"
-  local bytes
+  local url="$1" out="$2"
+  local raw="$RUNTIME_WORK/sub-raw" decoded="$RUNTIME_WORK/sub-decoded" input bytes
+  local max_bytes=1048576
 
-  case "$url" in
-    https://*) ;;
-    *) die_json "subscription URL must use https://" ;;
-  esac
+  [ "${#url}" -le 8192 ] && subscription_name_from_url "$url" >/dev/null ||
+    die_json "subscription URL must contain a valid HTTPS hostname"
 
-  curl -fsSL --proto '=https' --connect-timeout 10 --max-time 45 "$url" -o "$raw" ||
-    die_json "could not download subscription"
-  bytes="$(wc -c < "$raw" | tr -d ' ')"
-  [ "$bytes" -gt 0 ] && [ "$bytes" -le 1048576 ] || {
-    rm -f "$raw"
-    die_json "subscription response size is invalid"
-  }
-
-  if grep -q '^vless://' "$raw" 2>/dev/null; then
-    cp "$raw" "$out"
-  elif decode_base64_file "$raw" "$out" 2>/dev/null && grep -q '^vless://' "$out" 2>/dev/null; then
-    :
-  else
-    rm -f "$raw" "$out"
-    die_json "subscription did not contain supported VLESS links"
+  # Bound disk writes even when neither the server nor curl knows the size in advance.
+  if ! (
+    set -o pipefail
+    curl -q --globoff -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 \
+      --max-time 45 --max-filesize "$max_bytes" -- "$url" |
+      head -c "$((max_bytes + 1))" > "$raw"
+  ) 2>/dev/null; then
+    die_json "could not download subscription within the size limit"
   fi
-  rm -f "$raw"
+  bytes="$(wc -c < "$raw")"
+  [ "$bytes" -gt 0 ] && [ "$bytes" -le "$max_bytes" ] ||
+    die_json "subscription response size is invalid"
+
+  input="$raw"
+  if ! grep -Eq '^[[:space:]]*vless(://|%3[aA])' "$raw"; then
+    decode_base64_file "$raw" "$decoded" 2>/dev/null ||
+      die_json "subscription did not contain supported VLESS links"
+    input="$decoded"
+  fi
+  # Reject before profile parsing or state changes. Counting invalid candidates
+  # too keeps work bounded even when the response has no usable profiles.
+  LC_ALL=C awk '
+    /^[[:space:]]*vless(:\/\/|%3[aA])/ {
+      if (++count > 64 || length($0) > 8192) exit 1
+      print
+    }
+    END { if (!count) exit 1 }
+  ' "$input" > "$out" || die_json "subscription has no supported links or exceeds the profile limit"
+  rm -f "$raw" "$decoded" "$RUNTIME_WORK/sub-base64"
 }
 
 sync_subscription() {
@@ -4227,7 +4234,7 @@ cmd_subscription_add() {
   url="$(trim_input "$url")"
   case "$url" in https://*) ;; *) die_json "subscription URL must use https://" ;; esac
   id="$(subscription_id_from_url "$url")"
-  name="$(subscription_name_from_url "$url")"
+  name="$(subscription_name_from_url "$url")" || die_json "invalid HTTPS subscription hostname"
   sync_subscription "$id" "$name" "$url"
   status_json
 }
