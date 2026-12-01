@@ -37,7 +37,10 @@ for kind in dependency rollback install; do
   [ ! -f "/etc/nftables.d/00-premier_xray_$kind.nft" ] || break
 done
 [ -f "/etc/nftables.d/00-premier_xray_$kind.nft" ] || exit 0
-for iface in br-lan tailscale0; do
+for iface in br-lan tailscale0 /sys/class/net/br-lan/brif/*; do
+  case "$iface" in
+    /*) [ -e "$iface" ] || continue; iface="${iface##*/}" ;;
+  esac
   forwarding="/proc/sys/net/ipv4/conf/$iface/forwarding"
   [ ! -w "$forwarding" ] || printf '0\n' > "$forwarding" || exit 1
 done
@@ -67,7 +70,13 @@ vpn_guard_hold_forwarding() (
   local directory="${ROOT_PREFIX:-}/var/run/premier-router-forwarding" iface flag saved value work
   umask 077
   [ ! -L "$directory" ] && mkdir -p "$directory" && chmod 700 "$directory" || exit 1
-  for iface in br-lan tailscale0; do
+  # Netifd can detach a LAN port before carrier goes away. Preserve the
+  # same forwarding hold on the members while that port can still receive.
+  for iface in br-lan tailscale0 "${ROOT_PREFIX:-}/sys/class/net/br-lan/brif/"*; do
+    case "$iface" in
+      /*) [ -e "$iface" ] || continue; iface="${iface##*/}" ;;
+    esac
+    case "$iface" in ''|.*|*[!A-Za-z0-9._-]*) exit 1 ;; esac
     flag="${ROOT_PREFIX:-}/proc/sys/net/ipv4/conf/$iface/forwarding"
     [ -e "$flag" ] || continue
     saved="$directory/$iface"
@@ -89,10 +98,12 @@ vpn_guard_release_forwarding() (
   local directory="${ROOT_PREFIX:-}/var/run/premier-router-forwarding" iface flag saved value
   [ ! -L "$directory" ] || exit 1
   [ -d "$directory" ] || exit 0
-  for iface in br-lan tailscale0; do
-    saved="$directory/$iface"
+  # Use the saved names because a port may have detached in the meantime.
+  for saved in "$directory/"*; do
     [ ! -L "$saved" ] || exit 1
     [ -f "$saved" ] || continue
+    iface="${saved##*/}"
+    case "$iface" in ''|.*|*[!A-Za-z0-9._-]*) exit 1 ;; esac
     value="$(cat "$saved")" || exit 1
     case "$value" in 0|1) ;; *) exit 1 ;; esac
     flag="${ROOT_PREFIX:-}/proc/sys/net/ipv4/conf/$iface/forwarding"
