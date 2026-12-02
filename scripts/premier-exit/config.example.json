@@ -1,0 +1,12 @@
+{
+  "name": "exit-example",
+  "public_address": "192.0.2.10",
+  "listen_address": "192.0.2.10",
+  "vpn_port": 8443,
+  "panel_port": 2053,
+  "panel_path": "/staging/",
+  "panel_user": "staging-operator",
+  "reality_server_name": "www.microsoft.com",
+  "client_names": ["direct-canary", "relay-canary"],
+  "client_ttl_hours": 72
+}
