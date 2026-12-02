@@ -30,8 +30,11 @@ printf '%s\n' '*/1 * * * * /usr/sbin/vpn-ui auto-tick >/tmp/vpn-ui-auto.log 2>&1
 
 chmod 0755 /www/cgi-bin/firstboot-setup /usr/sbin/vpn-ui /usr/sbin/vpn-ui-update
 
-/etc/init.d/rpcd enable >/dev/null 2>&1 || true
-/etc/init.d/uhttpd enable >/dev/null 2>&1 || true
+# The physical owner establishes a valid root login before web administration.
+for service in uhttpd rpcd dropbear; do
+  "/etc/init.d/$service" stop >/dev/null 2>&1 || true
+  "/etc/init.d/$service" disable
+done
 /etc/init.d/cron enable >/dev/null 2>&1 || true
 /etc/init.d/adguardhome disable >/dev/null 2>&1 || true
 [ -x /etc/init.d/xray ] && [ -x /etc/init.d/xray-transparent ]

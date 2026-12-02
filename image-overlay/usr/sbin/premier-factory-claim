@@ -1,0 +1,46 @@
+#!/bin/ash
+set -eu
+umask 077
+state=/etc/firstboot-wizard
+[ "$(id -u)" = 0 ] && [ -t 0 ] || exit 1
+case "$(tty)" in
+  /dev/console|/dev/ttyS[0-9]*|/dev/ttyAMA[0-9]*|/dev/tty[0-9]*) ;;
+  *) printf '%s\n' 'Run this command from the physical console.' >&2; exit 1 ;;
+esac
+mkdir -p "$state"
+[ ! -L "$state" ] && [ ! -L "$state/claim.guard" ]
+exec 9>>"$state/claim.guard"
+flock -n 9
+for marker in complete package-install; do
+  [ ! -e "$state/$marker" ] && [ ! -L "$state/$marker" ]
+done
+root_hash="$(awk -F: '$1 == "root" {print $2}' /etc/shadow)"
+case "$root_hash" in
+  '$'*) ;;
+  *) passwd root ;;
+esac
+case "$(awk -F: '$1 == "root" {print $2}' /etc/shadow)" in '$'*) ;; *) exit 1 ;; esac
+/etc/init.d/rpcd enable
+/etc/init.d/rpcd start
+/etc/init.d/uhttpd enable
+/etc/init.d/uhttpd start
+certificate="$(uci -q get uhttpd.main.cert)"
+[ -f "$certificate" ]
+fingerprint="$(
+  if grep -Fq -e '-----BEGIN CERTIFICATE-----' "$certificate" 2>/dev/null; then
+    sed -n '/^-----BEGIN CERTIFICATE-----$/,/^-----END CERTIFICATE-----$/p' "$certificate" |
+      sed '1d;$d' | base64 -d
+  else
+    cat "$certificate"
+  fi | sha256sum | awk '{print $1}'
+)"
+token="$(head -c 32 /dev/urandom | od -An -v -tx1 | tr -d '[:space:]')"
+printf '%s\n' "$token" | grep -Eq '^[0-9a-f]{64}$'
+tmp="$(mktemp "$state/.claim.XXXXXX")"
+trap 'rm -f "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+printf '%s %s\n' "$(printf '%s' "$token" | sha256sum | awk '{print $1}')" \
+  "$(($(date +%s) + 600))" > "$tmp"
+mv "$tmp" "$state/console-claim"
+printf 'Verify the router HTTPS certificate SHA-256 before entering the claim: %s\n' "$fingerprint"
+printf 'One-time claim (ten minutes): %s\n' "$token"

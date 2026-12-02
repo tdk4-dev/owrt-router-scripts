@@ -54,6 +54,7 @@ const state = {
   form: {
     account: {
       login: 'root',
+      consoleClaim: '',
       password: '',
       passwordConfirm: '',
       authorizedKeys: ''
@@ -137,6 +138,8 @@ function validateStep(index = state.step) {
       errors.push('This OpenWrt image supports root SSH login only.');
     if (form.account.password.length < 8)
       errors.push('SSH password must be at least 8 characters.');
+    if (routerApiMode && !/^[0-9a-f]{64}$/.test(form.account.consoleClaim))
+      errors.push('Enter the one-time claim from the router’s physical console.');
     if (form.account.password !== form.account.passwordConfirm)
       errors.push('Password confirmation does not match.');
   }
@@ -339,6 +342,14 @@ function renderAccount() {
         path: 'account.passwordConfirm',
         autocomplete: 'new-password'
       })}
+      ${routerApiMode ? inputField({
+        id: 'account-console-claim',
+        label: 'Physical console claim',
+        value: account.consoleClaim,
+        path: 'account.consoleClaim',
+        type: 'password',
+        autocomplete: 'off'
+      }) : ''}
       <div class="field">
         <label>Router address</label>
         <div class="badge good">http://${escapeHtml(state.router.lanIp)}</div>

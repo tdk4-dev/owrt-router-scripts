@@ -1,14 +1,14 @@
 #!/bin/ash
 set -u
+umask 077
 
 LAN_IP="10.77.0.1"
 LAN_CIDR="10.77.0.0/24"
 HOSTNAME="openwrt-fin0"
 STATE_DIR="/etc/firstboot-wizard"
 COMPLETE_FILE="$STATE_DIR/complete"
-APPLY_LOCK="$STATE_DIR/apply.lock"
-PAYLOAD="/tmp/firstboot-setup.$$.json"
-FILTERS_FILE="/tmp/firstboot-adguard-filters.$$"
+APPLY_LOCK="$STATE_DIR/claim.guard"
+CLAIM="$STATE_DIR/console-claim"
 
 json_escape() {
   printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\r//g' | tr '\n' ' '
@@ -44,7 +44,8 @@ ok_status() {
 
 read_body() {
   local len="${CONTENT_LENGTH:-0}"
-  [ "$len" -gt 0 ] 2>/dev/null || return 0
+  case "$len" in ""|*[!0-9]*) return 1 ;; esac
+  [ "$len" -gt 0 ] && [ "$len" -le 65536 ] || return 1
   dd bs=1 count="$len" 2>/dev/null
 }
 
@@ -150,7 +151,7 @@ configure_account() {
   [ "$login" = "root" ] || fail "This image supports root SSH login only."
   [ "${#password}" -ge 8 ] || fail "SSH password must be at least 8 characters."
   [ "$password" = "$confirm" ] || fail "Password confirmation does not match."
-  printf '%s\n%s\n' "$password" "$password" | passwd root >/tmp/firstboot-passwd.log 2>&1 ||
+  printf '%s\n%s\n' "$password" "$password" | passwd root >"$work/passwd.log" 2>&1 ||
     fail "Could not set root password."
 
   mkdir -p /etc/dropbear
@@ -172,8 +173,8 @@ wait_http() {
 
 rewrite_adguard_filters() {
   local selected="$1"
-  local yaml="/tmp/firstboot-adguard-yaml.$$"
-  local out="/tmp/firstboot-adguard-config.$$"
+  local yaml="$work/adguard-filters.yaml"
+  local out="$work/adguard-config.yaml"
 
   write_selected_filters_yaml "$selected" > "$yaml" || {
     rm -f "$yaml" "$FILTERS_FILE"
@@ -233,7 +234,7 @@ configure_adguard() {
   password_json="$(json_escape "$password")"
   payload="{\"web\":{\"ip\":\"0.0.0.0\",\"port\":3000},\"dns\":{\"ip\":\"0.0.0.0\",\"port\":5353},\"username\":\"$user_json\",\"password\":\"$password_json\"}"
   curl -fsS -X POST -H 'Content-Type: application/json' --data "$payload" \
-    http://127.0.0.1:3000/control/install/configure >/tmp/firstboot-adguard-install.log 2>&1 ||
+    http://127.0.0.1:3000/control/install/configure >"$work/firstboot-adguard-install.log" 2>&1 ||
     fail "AdGuardHome install API failed."
 
   sleep 2
@@ -241,7 +242,7 @@ configure_adguard() {
   [ -f /etc/adguardhome.yaml ] || fail "AdGuardHome did not write a config."
   rewrite_adguard_filters "$selected"
   chmod 600 /etc/adguardhome.yaml
-  AdGuardHome --check-config -c /etc/adguardhome.yaml -w /var/lib/adguardhome >/tmp/firstboot-adguard-check.log 2>&1 ||
+  AdGuardHome --check-config -c /etc/adguardhome.yaml -w /var/lib/adguardhome >"$work/firstboot-adguard-check.log" 2>&1 ||
     fail "AdGuardHome config validation failed."
 
   uci set dhcp.@dnsmasq[0].noresolv="1"
@@ -383,22 +384,42 @@ verify_tailscale_registration() {
   return 1
 }
 
+consume_console_claim() {
+  local proof digest expires extra stamp
+  [ -f "$CLAIM" ] && [ ! -L "$CLAIM" ] || return 1
+  proof="$(json_get '@.account.consoleClaim')"
+  printf '%s\n' "$proof" | grep -Eq '^[0-9a-f]{64}$' || return 1
+  read -r digest expires extra < "$CLAIM" || return 1
+  case "$expires" in ''|*[!0-9]*) return 1 ;; esac
+  stamp="$(date +%s)"
+  [ -z "$extra" ] && [ "$stamp" -le "$expires" ] &&
+    [ "$(printf '%s' "$proof" | sha256sum | awk '{print $1}')" = "$digest" ] || return 1
+  # The same claim cannot authorize a retry after any privileged operation.
+  rm "$CLAIM" && sync
+}
+
 apply_setup() {
   local login password confirm keys vpn_enabled vless adguard_enabled selected tailscale_enabled tailscale_url tailscale_key now
 
   if [ -e "$STATE_DIR/package-install" ] || [ -L "$STATE_DIR/package-install" ]; then
     fail "Package installations use authenticated LuCI: Network > VPN Panel."
   fi
-  mkdir -p "$STATE_DIR" || fail "Could not initialize first-boot setup state."
-  [ ! -f "$COMPLETE_FILE" ] ||
+  [ "${REQUEST_METHOD:-}" = POST ] && [ "${HTTPS:-}" = on ] ||
+    fail "Use the authenticated HTTPS setup channel."
+  [ -d "$STATE_DIR" ] && [ ! -L "$STATE_DIR" ] &&
+    [ ! -L "$APPLY_LOCK" ] || fail "Claim this router from its physical console first."
+  exec 9>>"$APPLY_LOCK"
+  flock -n 9 || fail "Another factory setup operation is in progress."
+  [ ! -e "$COMPLETE_FILE" ] && [ ! -L "$COMPLETE_FILE" ] ||
     fail "Initial setup is already complete. Sign in to LuCI to make changes."
-  mkdir "$APPLY_LOCK" 2>/dev/null ||
-    fail "Initial setup is already complete or another setup request is in progress."
-  trap 'rm -f "$PAYLOAD" "$FILTERS_FILE"; rmdir "$APPLY_LOCK" 2>/dev/null || true' EXIT
-  [ ! -f "$COMPLETE_FILE" ] ||
-    fail "Initial setup is already complete. Sign in to LuCI to make changes."
-
-  read_body > "$PAYLOAD"
+  work="$(mktemp -d /tmp/premier-factory-setup.XXXXXX)" ||
+    fail "Could not allocate private setup state."
+  trap 'rm -rf "$work"' EXIT
+  trap 'exit 1' HUP INT TERM
+  PAYLOAD="$work/payload.json"
+  FILTERS_FILE="$work/adguard-filters"
+  read_body > "$PAYLOAD" || fail "Invalid setup request size."
+  consume_console_claim || fail "A fresh claim from this router's physical console is required."
   login="$(json_get '@.account.login')"
   password="$(json_get '@.account.password')"
   confirm="$(json_get '@.account.passwordConfirm')"

@@ -38,7 +38,6 @@ ARTIFACT_PREFIX="${ARTIFACT_PREFIX:-$DEFAULT_ARTIFACT_PREFIX}"
 IB_NAME="openwrt-imagebuilder-$OPENWRT_VERSION-$IB_TARGET_NAME.Linux-x86_64"
 IB_ARCHIVE="$IB_NAME.tar.zst"
 IB_URL="https://downloads.openwrt.org/releases/$OPENWRT_VERSION/targets/$TARGET_DIR/$IB_ARCHIVE"
-IB_DIR="$WORK_DIR/$IB_NAME"
 OVERLAY="$WORK_DIR/overlay-$IB_TARGET_NAME-$PROFILE"
 PROFILE_INFO="$WORK_DIR/profile-info-$IB_TARGET_NAME-$PROFILE.txt"
 BUILD_LOG="$OUT_DIR/$ARTIFACT_PREFIX.build.log"
@@ -120,21 +119,30 @@ while read -r pkg version architecture sha size filename; do
     { printf 'Canonical package manifest hash/size mismatch: %s\n' "$pkg" >&2; exit 1; }
 done < "$PROJECT_PACKAGE_MANIFEST"
 
-if [ ! -d "$IB_DIR" ]; then
-  if [ ! -f "$WORK_DIR/$IB_ARCHIVE" ]; then
-    printf 'Downloading ImageBuilder %s for %s...\n' "$OPENWRT_VERSION" "$TARGET_DIR"
-    curl -fL --connect-timeout 15 --max-time 600 "$IB_URL" -o "$WORK_DIR/$IB_ARCHIVE"
-  else
-    printf 'Using preloaded ImageBuilder archive: %s\n' "$WORK_DIR/$IB_ARCHIVE"
-  fi
-  tar --use-compress-program=unzstd -xf "$WORK_DIR/$IB_ARCHIVE" -C "$WORK_DIR"
-fi
-
+# Pin the official per-release artifact. Cached extracted trees are never used.
+case "$OPENWRT_VERSION:$TARGET_DIR" in
+  24.10.5:x86/64) ib_sha=78ce7cda0409e4afad9226c3018c8827264790ae198118dfc735339d8211fc61 ;;
+  24.10.5:mediatek/filogic) ib_sha=ba77b7f971b619420d22259abd0146949e123e5b078d1463bd77760dae6b91ec ;;
+  24.10.8:mediatek/filogic) ib_sha=cbf7b0914991f1462fa52de592fa515faeaafce7ccbca075a0363162524e991b ;;
+  *) printf '%s\n' 'No reviewed ImageBuilder digest for this target and OpenWrt version.' >&2; exit 1 ;;
+esac
+ib_stage="$(mktemp -d "$WORK_DIR/.verified-imagebuilder.XXXXXX")"
 cleanup_pinned_imagebuilder_private_key() {
-  if [ -n "$PINNED_IMAGEBUILDER_PRIVATE_KEY" ]; then
-    rm -f "$PINNED_IMAGEBUILDER_PRIVATE_KEY"
-  fi
+  rm -rf "$ib_stage"
 }
+trap cleanup_pinned_imagebuilder_private_key EXIT
+trap 'exit 1' HUP INT TERM
+cached="$WORK_DIR/$IB_ARCHIVE"
+if [ -e "$cached" ] || [ -L "$cached" ]; then
+  [ -f "$cached" ] && [ ! -L "$cached" ] || exit 1
+  cp "$cached" "$ib_stage/input.tar.zst"
+else
+  curl -q --proto '=https' --proto-redir '=https' -fL --connect-timeout 15 --max-time 600 \
+    "$IB_URL" -o "$ib_stage/input.tar.zst"
+fi
+"$ROOT_DIR/scripts/extract-verified-imagebuilder.sh" "$ib_stage/input.tar.zst" "$ib_sha" "$ib_stage"
+IB_DIR="$ib_stage/$IB_NAME"
+[ -f "$IB_DIR/Makefile" ] && [ ! -L "$IB_DIR/Makefile" ] || exit 1
 
 if [ -n "$IMAGEBUILDER_LOCAL_KEY_DIR" ]; then
   for key_file in key-build key-build.pub key-build.ucert key-build.ucert.revoke; do
