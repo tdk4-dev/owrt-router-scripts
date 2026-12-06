@@ -32,7 +32,7 @@ need() { command -v "$1" >/dev/null 2>&1 || fail "missing required command: $1";
 for tool in awk cmp cp date find grep gzip jq sed sha256sum sort tar wc "$USIGN_BIN"; do need "$tool"; done
 
 case "$APP_VERSION:$PKG_VERSION" in
-  0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1|0.7.11:0.7.11-*|0.7.11-rc.*:0.7.11~rc*-*) ;;
+  0.7.13:0.7.13-1|0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1|0.7.11:0.7.11-*|0.7.11-rc.*:0.7.11~rc*-*) ;;
   *) fail "unsupported Router UI release identity: $APP_VERSION / $PKG_VERSION" ;;
 esac
 case "$RELEASE_CHANNEL" in candidate|stable) ;; *) fail "unsupported release channel: $RELEASE_CHANNEL" ;; esac
@@ -75,7 +75,7 @@ jq --arg target "$APP_VERSION" --arg package "$PKG_VERSION" \
   "$ROOT_DIR/release/transition-matrix.json" > \
   "$RELEASE_DIR/historical-rescue-support-matrix.json"
 cp "$ROOT_DIR/docs/historical-rescue-support-matrix.md" "$RELEASE_DIR/historical-rescue-support-matrix.md"
-if [ "${APP_VERSION%%-rc.*}" = 0.7.12 ]; then
+if [ "${APP_VERSION%%-rc.*}" = 0.7.12 ] || [ "$APP_VERSION" = 0.7.13 ]; then
   cp "$ROOT_DIR/luci-vpn-ui/RELEASE_NOTES.md" "$RELEASE_DIR/INSTALLATION-RECOVERY.md"
 else
   cp "$ROOT_DIR/docs/ordinary-user-ipk-installation.md" "$RELEASE_DIR/INSTALLATION-RECOVERY.md"
@@ -271,7 +271,18 @@ fi
 
 SUPPORTED_OPENWRT='{"min":"24.10.0","max":"24.10.99"}'
 SUPPORTED_TARGETS='["x86/64","mediatek/filogic"]'
-if [ "$APP_VERSION" = 0.7.12 ]; then
+MANAGED_TRANSITIONS_JSON='[]'
+if [ "$APP_VERSION" = 0.7.13 ]; then
+  [ "$RELEASE_CHANNEL" = stable ] && [ "$IMAGES_JSON" = '[]' ] ||
+    fail "0.7.13 requires package-only stable-format artifacts"
+  SUPPORTED_OPENWRT='{"min":"24.10.5","max":"24.10.8"}'
+  TRANSITIONS_JSON='[]'
+  MANAGED_TRANSITIONS_JSON='[
+    {"source_version":"0.7.9","source_protocol":1,"mode":"compatibility-adapter"},
+    {"source_version":"0.7.10","source_protocol":1,"mode":"rescue"},
+    {"source_version":"0.7.11","source_protocol":2,"mode":"package-v2"},
+    {"source_version":"0.7.12","source_protocol":2,"mode":"package-v2"}]'
+elif [ "$APP_VERSION" = 0.7.12 ]; then
   [ "$RELEASE_CHANNEL" = stable ] || fail "0.7.12 uses the stable manifest channel"
   [ "$IMAGES_JSON" = '[]' ] || fail "0.7.12 is package-only"
   SUPPORTED_OPENWRT='{"min":"24.10.5","max":"24.10.8"}'
@@ -318,6 +329,7 @@ jq -n \
   --argjson package_feed "$FEED_JSON" \
   --argjson installed_manifest "$INSTALLED_MANIFEST_JSON" \
   --argjson transitions "$TRANSITIONS_JSON" \
+  --argjson managed_transitions "$MANAGED_TRANSITIONS_JSON" \
   --argjson supported_openwrt "$SUPPORTED_OPENWRT" \
   --argjson supported_targets "$SUPPORTED_TARGETS" \
   --argjson images "$IMAGES_JSON" \
@@ -356,11 +368,12 @@ jq -n \
       reason:"the bundle embeds this signed manifest, so a self hash is impossible"
     },
     images:$images
-  }' | jq -S . > "$MANIFEST"
+  } + (if ($managed_transitions | length) > 0 then {managed_transitions:$managed_transitions} else {} end)' |
+  jq -S . > "$MANIFEST"
 "$USIGN_BIN" -S -m "$MANIFEST" -s "$SIGNING_KEY" \
   -x "$RELEASE_DIR/router-release-manifest.json.sig"
 
-if [ "$APP_VERSION" = 0.7.12 ]; then
+if [ "$APP_VERSION" = 0.7.12 ] || [ "$APP_VERSION" = 0.7.13 ]; then
   need python3
   xray_inputs="${ROUTER_UI_XRAY_INPUT_DIR:-$STAGE/xray-inputs}"
   if [ -n "${ROUTER_UI_XRAY_INPUT_DIR:-}" ]; then
@@ -372,8 +385,10 @@ if [ "$APP_VERSION" = 0.7.12 ]; then
     "$RELEASE_DIR" "$RELEASE_PUBLIC_KEY" "$SIGNING_KEY" --usign "$USIGN_BIN" "$@" ||
     fail "could not stage the signed Xray dependency set"
   cp "$STAGE/xray/"* "$RELEASE_DIR/"
-  "$ROOT_DIR/scripts/render-xray-dependency-installer.sh" > "$RELEASE_DIR/apply-xray-dependency.sh"
-  chmod 755 "$RELEASE_DIR/apply-xray-dependency.sh"
+  if [ "$APP_VERSION" = 0.7.12 ]; then
+    "$ROOT_DIR/scripts/render-xray-dependency-installer.sh" > "$RELEASE_DIR/apply-xray-dependency.sh"
+    chmod 755 "$RELEASE_DIR/apply-xray-dependency.sh"
+  fi
 fi
 
 POINTER="$RELEASE_DIR/$RELEASE_CHANNEL-channel.json"

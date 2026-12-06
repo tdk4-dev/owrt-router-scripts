@@ -75,7 +75,7 @@ def main():
     subprocess.run([options.usign, "-q", "-V", "-p", str(options.public_key),
                     "-m", str(manifest), "-x", str(manifest.with_suffix(".json.sig"))], check=True)
     candidate = json.loads(manifest.read_text())
-    identities = {("0.7.12", "stable"), ("0.7.12-rc.1", "candidate"), ("0.7.12-rc.2", "candidate")}
+    identities = {("0.7.13", "stable"), ("0.7.12", "stable"), ("0.7.12-rc.1", "candidate"), ("0.7.12-rc.2", "candidate")}
     if (candidate["app_version"], candidate["channel"]) not in identities:
         raise ValueError("Unexpected Router UI release identity")
     if options.fetch_missing:
@@ -118,10 +118,12 @@ def main():
                                     "control.tar.gz": (0o644, archive(control)),
                                     "data.tar.gz": (0o644, archive(data))}))
         rollback = options.output / stock_path.name
-        shutil.copyfile(stock_path, rollback)
+        if candidate["app_version"] != "0.7.13":
+            shutil.copyfile(stock_path, rollback)
         packages[architecture] = {"target": locked["target"],
-                                  "upgrade": describe(output, binary),
-                                  "rollback": describe(rollback, rollback_binary)}
+                                  "upgrade": describe(output, binary)}
+        if candidate["app_version"] != "0.7.13":
+            packages[architecture]["rollback"] = describe(rollback, rollback_binary)
     companion = options.output / "xray-dependency.json"
     companion.write_text(json.dumps({
         "schema_version": 1,

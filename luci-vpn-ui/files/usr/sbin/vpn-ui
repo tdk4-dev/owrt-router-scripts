@@ -4436,6 +4436,10 @@ cmd_apply_rules() {
 
 cmd_check() {
   local selected tmpcfg
+  # Generated validation uses temporary logs. The candidate can be checked
+  # before its boot service creates the live Xray log directory.
+  local XRAY_ACCESS_LOG="$RUNTIME_WORK/check-access.log"
+  local XRAY_ERROR_LOG="$RUNTIME_WORK/check-error.log"
 
   if adoption_state_load; then
     discover_active_xray_config || die_json "$ACTIVE_XRAY_DISCOVERY_ERROR"

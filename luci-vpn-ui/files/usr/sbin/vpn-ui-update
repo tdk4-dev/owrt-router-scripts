@@ -887,6 +887,11 @@ protected_path_list() {
     /etc/vpn-ui-update.conf-opkg \
     /etc/crontabs/root \
     /usr/lib/opkg/status
+  if [ "$J_INVOCATION" = managed ]; then
+    managed_xray_paths
+    printf '%s\n' /etc/rc.d/S05premier-router-update-recovery /etc/premier-router/core-conffile-prestate
+    [ ! -f "$TXN_DIR/rollback/openwrt-package-paths" ] || cat "$TXN_DIR/rollback/openwrt-package-paths"
+  fi
   for package in $PR_PROJECT_PACKAGES; do
     find "${ROOT_PREFIX}/usr/lib/opkg/info" -maxdepth 1 -type f \
       -name "$package.*" -print 2>/dev/null | while IFS= read -r path; do
@@ -903,20 +908,30 @@ protected_validation_path_list() {
     /etc/vpn-ui-update.conf \
     /etc/vpn-ui-update.conf-opkg \
     /etc/crontabs/root
+  if [ "$J_INVOCATION" = managed ]; then
+    printf '%s\n' /usr/local/bin/xray-latest /etc/init.d/xray-exit-st \
+      /etc/init.d/md0_cascade_home /etc/rc.d/S94md0_cascade_home /etc/rc.d/K09md0_cascade_home \
+      /etc/rc.d/S95xray-exit-st /etc/rc.d/K10xray-exit-st
+  fi
+}
+
+fingerprint_mode() {
+  stat -c '%a:%u:%g' "$1" 2>/dev/null ||
+    LC_ALL=C ls -ldn "$1" | awk 'NF >= 5 { print $1 ":" $3 ":" $4 }'
 }
 
 fingerprint_one() {
   local actual="$1" logical="$2" out="$3" mode sha link
   if [ -L "$actual" ]; then
-    mode="$(stat -c '%a:%u:%g' "$actual" 2>/dev/null || printf unknown)"
+    mode="$(fingerprint_mode "$actual")"
     link="$(readlink "$actual")"
     printf 'link %s %s %s\n' "$mode" "$link" "$logical" >> "$out"
   elif [ -f "$actual" ]; then
-    mode="$(stat -c '%a:%u:%g' "$actual" 2>/dev/null || printf unknown)"
+    mode="$(fingerprint_mode "$actual")"
     sha="$(pr_sha256 "$actual")"
     printf 'file %s %s %s\n' "$mode" "$sha" "$logical" >> "$out"
   elif [ -d "$actual" ]; then
-    mode="$(stat -c '%a:%u:%g' "$actual" 2>/dev/null || printf unknown)"
+    mode="$(fingerprint_mode "$actual")"
     printf 'dir %s - %s\n' "$mode" "$logical" >> "$out"
   else
     printf 'missing - - %s\n' "$logical" >> "$out"
@@ -1531,10 +1546,18 @@ snapshot_protected_state() {
     tar -czf "$rollback/protected-state.tar.gz" -T /dev/null || return 1
   fi
   tar -tzf "$rollback/protected-state.tar.gz" >/dev/null || return 1
+  if [ "$J_INVOCATION" = managed ]; then
+    managed_verify_xray_preimage &&
+      pr_sha256 "$rollback/protected-state.tar.gz" > "$rollback/protected-state.sha256" || return 1
+  fi
 }
 
 restore_protected_state() {
   local rollback="$TXN_DIR/rollback" path current
+  if [ "$J_INVOCATION" = managed ]; then
+    regular_nonsymlink_file "$rollback/protected-state.sha256" &&
+      [ "$(pr_sha256 "$rollback/protected-state.tar.gz")" = "$(pr_read_first "$rollback/protected-state.sha256")" ] || return 1
+  fi
   while IFS= read -r path; do
     [ -n "$path" ] || continue
     rm -rf "${ROOT_PREFIX}${path}"
@@ -1815,7 +1838,7 @@ space_preflight() {
   local reservation="$TXN_DIR/reservation.json"
   derive_candidate_owned_paths "$assets" "$manifest" "$TXN_DIR/candidate.paths.list" \
     "$TXN_DIR/candidate.dirs.list" || return 1
-  asset_bytes="$(find "$assets" -type f -exec wc -c {} \; 2>/dev/null |
+  asset_bytes="$(find "$assets" "$TXN_DIR/downloads" -type f -exec wc -c {} \; 2>/dev/null |
     awk '{ total += $1 } END { print total + 0 }')"
   extraction_bytes="$(candidate_extraction_bytes "$assets" "$manifest")"
   if [ "$J_SOURCE_TYPE" = legacy ]; then
@@ -1827,6 +1850,14 @@ space_preflight() {
     "${ROOT_PREFIX}/etc/init.d/xray-transparent" "${ROOT_PREFIX}/etc/xray" \
     "${ROOT_PREFIX}/etc/vpn-ui-update.conf" "${ROOT_PREFIX}/etc/crontabs/root" \
     "${ROOT_PREFIX}/usr/lib/opkg/status")"
+  if [ "$J_INVOCATION" = managed ]; then
+    config_bytes=$((config_bytes + $(tree_bytes "${ROOT_PREFIX}/usr/bin/xray"       "${ROOT_PREFIX}/usr/local/bin/xray-latest")))
+    extraction_bytes=$((extraction_bytes + 40 * 1024 * 1024))
+    if [ -f "$TXN_DIR/rollback/openwrt-package-paths" ]; then
+      config_bytes=$((config_bytes + $(candidate_existing_bytes "$TXN_DIR/rollback/openwrt-package-paths")))
+      extraction_bytes=$((extraction_bytes + 8 * 1024 * 1024))
+    fi
+  fi
   asset_kib="$(bytes_to_kib "$asset_bytes")"
   extraction_kib="$(bytes_to_kib "$extraction_bytes")"
   rollback_kib="$(bytes_to_kib "$rollback_bytes")"
@@ -1940,6 +1971,9 @@ prepare_rollback() {
   protected_hashes "$TXN_DIR/rollback/protected.sha256" || return 1
   snapshot_protected_state || return 1
   record_services "$TXN_DIR/rollback/services" || return 1
+  if [ "$J_INVOCATION" = managed ]; then
+    grep '^xray ' "$TXN_DIR/rollback/services" > "$TXN_DIR/rollback/xray-runtime" || return 1
+  fi
   cp "$SELF_PATH" "$TXN_DIR/rollback/source-supervisor" &&
     cp "$LIB" "$TXN_DIR/rollback/update-lib.sh" &&
     chmod 700 "$TXN_DIR/rollback/source-supervisor" "$TXN_DIR/rollback/update-lib.sh" || return 1
@@ -1950,8 +1984,10 @@ prepare_rollback() {
   elif [ -z "$ROOT_PREFIX" ] && ! command -v vpn_guard_arm >/dev/null 2>&1; then
     return 1
   fi
-  if [ "$J_SOURCE_TYPE" = ipk ]; then
+  if [ "$J_SOURCE_TYPE" = ipk ] || [ "$J_INVOCATION" = managed ]; then
     snapshot_transparent_init_prestate || return 1
+  fi
+  if [ "$J_SOURCE_TYPE" = ipk ]; then
     snapshot_ipk_source || return 1
   else
     legacy_source_validate || return 1
@@ -1976,7 +2012,7 @@ prepare_rollback() {
 # Running its preinst would be too late: opkg can remove the old core first.
 package_xray_preflight() (
   local ipk="$1" work target key version hash installed binary receipt
-  case "${J_TARGET_APP_VERSION%%-rc.*}" in 0.7.12) ;; *) return 0 ;; esac
+  case "${J_TARGET_APP_VERSION%%-rc.*}" in 0.7.12|0.7.13) ;; *) return 0 ;; esac
   target="$(pr_detect_target)"
   case "$target" in
     x86/64) key=required_xray_amd64 ;;
@@ -2019,6 +2055,10 @@ dependencies_installed() {
         *[!a-zA-Z0-9+_.-]*) return 1 ;;
       esac
       installed="$("$OPKG_BIN" status "$name" 2>/dev/null)" || return 1
+      if [ -n "${PR_MANAGED_DEPENDENCY_PLAN:-}" ] &&
+        awk -v package="$name" '$1 == package { found=1 } END { exit !found }' "$PR_MANAGED_DEPENDENCY_PLAN"; then
+        continue
+      fi
       printf '%s\n' "$installed" | grep -q '^Status:.* installed$' || {
         printf 'Missing required preinstalled dependency: %s\n' "$name" >> "$LOG_FILE"
         return 1
@@ -2084,7 +2124,11 @@ restart_local_services() {
 }
 
 candidate_validate() {
-  local manifest="$1" assets="$2" phase="$3" validator output expected_hash expected_size
+  local manifest="$1" assets="$2" phase="$3" validator output expected_hash expected_size core
+  if [ "$J_INVOCATION" = managed ]; then
+    core="$(pr_json_get "$manifest" '@.packages[0].filename' '.packages[0].filename // empty')"
+    pr_safe_asset_name "$core" && package_xray_preflight "$assets/$core" || return 1
+  fi
   regular_nonsymlink_file "$TXN_DIR/rollback/protected.sha256" || return 1
   if [ "$phase" = candidate ] && [ -f "$TEST_MARKER.force-candidate-failure" ]; then
     rm -f "$TEST_MARKER.force-candidate-failure"
@@ -2377,6 +2421,13 @@ rollback_transaction() {
   JOURNAL="$TXN_DIR/state.json"
   journal_load "$JOURNAL" || return 1
   [ "$J_TRANSACTION_ID" = "$transaction" ] && [ "$J_MUTATION_STARTED" = true ] || return 1
+  if [ "$J_INVOCATION" = managed ] &&
+    ! { regular_nonsymlink_file "$TXN_DIR/rollback/protected-state.sha256" &&
+      [ "$(pr_sha256 "$TXN_DIR/rollback/protected-state.tar.gz")" = \
+        "$(pr_read_first "$TXN_DIR/rollback/protected-state.sha256")" ]; }; then
+    set_error rollback protected_preimage_invalid "managed recovery archive failed verification"
+    return 1
+  fi
   rollback_guard_start || {
     set_error rollback forwarding_guard_failed "could not establish the persistent rollback forwarding guard"
     return 1
@@ -2514,7 +2565,7 @@ fail_before_mutation() {
 
 apply_verified_assets() {
   local assets="$1" manifest="$2" signature="$3" invocation="$4" delegate="${5:-no}"
-  local key_id rc="" source_version source_protocol target_version object filename
+  local key_id rc="" source_version source_protocol target_version object filename xray_package core
   verify_update_manifest "$manifest" "$signature" offer || return 21
   key_id="$PR_TRUSTED_KEY_ID"
   new_transaction_allowed || return 22
@@ -2522,6 +2573,9 @@ apply_verified_assets() {
   source_protocol="$(source_protocol)"
   [ -n "$source_protocol" ] || source_protocol=1
   target_version="$(pr_json_get "$manifest" '@.app_version' '.app_version // empty')"
+  if [ "$invocation" = managed ] && [ "$target_version" != 0.7.13 ]; then
+    return 23
+  fi
   if [ "$target_version" = "$source_version" ]; then
     pr_manifest_validate "$manifest" "$key_id" "$source_version" "$source_protocol" \
       "$PR_TRUSTED_KEY_FINGERPRINT" || return 23
@@ -2531,7 +2585,7 @@ apply_verified_assets() {
   fi
   transaction_init "$manifest" "$invocation" || return 22
   pr_manifest_validate "$manifest" "$key_id" "$J_SOURCE_APP_VERSION" "$J_SOURCE_UPDATER_PROTOCOL" \
-    "$PR_TRUSTED_KEY_FINGERPRINT" ||
+    "$PR_TRUSTED_KEY_FINGERPRINT" "$invocation" ||
     fail_before_mutation 23 "signed manifest is incompatible with this source" || return $?
   set_state discovered || return 24
   if quarantine_exists && [ "$invocation" = auto ]; then
@@ -2539,6 +2593,12 @@ apply_verified_assets() {
   fi
   validate_asset_set "$assets" "$manifest" ||
     fail_before_mutation 28 "downloaded package or target asset verification failed" || return $?
+  if [ "$invocation" = managed ]; then
+    xray_package="$(managed_xray_asset "$assets" "$manifest")" ||
+      fail_before_mutation 28 "signed managed Xray dependency verification failed" || return $?
+    managed_prerequisites_plan "$manifest" "$assets" ||
+      fail_before_mutation 33 "required OpenWrt dependencies or signed package prerequisites unavailable" || return $?
+  fi
   space_preflight "$assets" "$manifest" ||
     fail_before_mutation 26 "calculated transaction reservation exceeds temporary or persistent free space" || return $?
   set_state preflight || return 27
@@ -2550,6 +2610,9 @@ apply_verified_assets() {
     pr_safe_asset_name "$filename" &&
       cp "$assets/$filename" "$TXN_DIR/downloads/$filename" || return 29
   done
+  if [ "$invocation" = managed ]; then
+    cp "$xray_package" "$assets/xray-dependency.json" "$assets/xray-dependency.json.sig"       "$TXN_DIR/downloads/" || return 29
+  fi
   set_state downloaded || return 29
   manifest="$TXN_DIR/router-release-manifest.json"
   signature="$TXN_DIR/router-release-manifest.json.sig"
@@ -2558,24 +2621,39 @@ apply_verified_assets() {
   validate_asset_set "$TXN_DIR/downloads" "$TXN_DIR/router-release-manifest.json" ||
     fail_before_mutation 30 "persistent downloaded asset verification failed" || return $?
   set_state verified || return 31
-  dependencies_installed "$manifest" "$TXN_DIR/downloads" ||
-    fail_before_mutation 33 "install required OpenWrt dependencies before starting the transaction" || return $?
+  if [ "$invocation" != managed ]; then
+    dependencies_installed "$manifest" "$TXN_DIR/downloads" ||
+      fail_before_mutation 33 "install required OpenWrt dependencies before starting the transaction" || return $?
+  fi
   filename="$(pr_json_get "$manifest" '@.packages[0].filename' '.packages[0].filename // empty')"
-  package_xray_preflight "$TXN_DIR/downloads/$filename" ||
-    fail_before_mutation 33 "verify the signed Xray dependency and preparation receipt before updating" || return $?
+  core="$TXN_DIR/downloads/$filename"
+  if [ "$invocation" = managed ]; then
+    xray_package="$(managed_xray_asset "$TXN_DIR/downloads" "$manifest")" &&
+      managed_xray_preflight "$xray_package" ||
+      fail_before_mutation 33 "Xray package or exact per-device rollback is unsupported" || return $?
+  else
+    package_xray_preflight "$core" ||
+      fail_before_mutation 33 "verify the signed Xray dependency and preparation receipt before updating" || return $?
+  fi
   create_config_recovery ||
     fail_before_mutation 32 "OpenWrt configuration recovery archive creation failed" || return $?
   prepare_rollback ||
     fail_before_mutation 33 "exact application rollback preparation failed" || return $?
   set_state snapshot_ready || return 34
   test_boundary before-mutation || return 35
-  if [ "$J_SOURCE_TYPE" = ipk ]; then
+  if [ "$J_SOURCE_TYPE" = ipk ] || [ "$invocation" = managed ]; then
     rollback_boot_register ||
       fail_before_mutation 33 "could not install independent boot recovery" || return $?
   fi
   J_MUTATION_STARTED=true
   set_state applying || return 35
-  install_packages "$manifest" "$TXN_DIR/downloads" || rc=36
+  if [ "$invocation" = managed ]; then
+    managed_prerequisites_apply && dependencies_installed "$manifest" "$TXN_DIR/downloads" &&
+      managed_xray_apply "$xray_package" "$core" || rc=42
+  fi
+  if [ -z "$rc" ]; then
+    install_packages "$manifest" "$TXN_DIR/downloads" || rc=36
+  fi
   if [ -z "${rc:-}" ]; then
     cleanup_package_conffile_artifacts "$manifest" "$TXN_DIR/downloads" || rc=37
   fi
@@ -2594,11 +2672,14 @@ apply_verified_assets() {
   if [ -z "${rc:-}" ]; then
     candidate_validate "$manifest" "$TXN_DIR/downloads" candidate || rc=40
   fi
+  if [ -z "$rc" ] && [ "$invocation" = managed ] && vpn_guard_active install; then
+    rollback_interception_wait && vpn_guard_clear install || rc=43
+  fi
   if [ -z "${rc:-}" ]; then
     commit_target "$TXN_DIR/downloads" "$manifest" "$signature" || rc=41
   fi
   if [ -z "${rc:-}" ]; then
-    if [ "$J_SOURCE_TYPE" = ipk ] && ! rollback_boot_clear; then
+    if [ "$invocation" != managed ] && [ "$J_SOURCE_TYPE" = ipk ] && ! rollback_boot_clear; then
       printf '%s\n' 'Independent boot recovery hook will be cleared on validation.' >> "$LOG_FILE"
     fi
     printf 'Router UI %s committed. Configuration recovery: %s\n' \

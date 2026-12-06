@@ -208,11 +208,12 @@ pr_target_supported() {
 }
 pr_transition_supported() {
   local manifest="$1" source_version="$2" source_protocol="$3"
-  local index=0 version protocol
+  local index=0 version protocol list=transitions
+  [ "${4:-}" != managed ] || list=managed_transitions
   while [ "$index" -lt 64 ]; do
-    version="$(pr_json_get "$manifest" "@.transitions[$index].source_version" ".transitions[$index].source_version // empty")"
+    version="$(pr_json_get "$manifest" "@.$list[$index].source_version" ".$list[$index].source_version // empty")"
     [ -n "$version" ] || break
-    protocol="$(pr_json_get "$manifest" "@.transitions[$index].source_protocol" ".transitions[$index].source_protocol // empty")"
+    protocol="$(pr_json_get "$manifest" "@.$list[$index].source_protocol" ".$list[$index].source_protocol // empty")"
     if [ "$version" = "$source_version" ] && [ "$protocol" = "$source_protocol" ]; then
       return 0
     fi
@@ -223,7 +224,7 @@ pr_transition_supported() {
 
 pr_manifest_validate() {
   local manifest="$1" expected_key_id="$2" source_version="$3" source_protocol="$4"
-  local expected_fingerprint="${5:-}" key_fingerprint
+  local expected_fingerprint="${5:-}" transition_mode="${6:-}" key_fingerprint
   local schema protocol channel app package_version tag commit dirty key_id minimum
   local openwrt_min openwrt_max openwrt_version target
   local installed_manifest installed_hash offered_hash
@@ -283,7 +284,7 @@ pr_manifest_validate() {
   else
     pr_version_newer "$app" "$source_version" ||
       pr_fail "release target is not newer than the installed version" || return 1
-    pr_transition_supported "$manifest" "$source_version" "$source_protocol" ||
+    pr_transition_supported "$manifest" "$source_version" "$source_protocol" "$transition_mode" ||
       pr_fail "unsupported source transition: $source_version protocol $source_protocol" || return 1
   fi
 

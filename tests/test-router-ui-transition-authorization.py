@@ -29,7 +29,7 @@ class TransitionAuthorization(unittest.TestCase):
         )
         cls.validator = block(
             ROOT / "scripts/validate-staged-release.sh",
-            r'^if \[ "\$APP_VERSION" = 0\.7\.12 \]; then\n  jq -e .*?^fi$',
+            r'^if \[ "\$APP_VERSION" = 0\.7\.13 \]; then\n  jq -e .*?^fi$',
         )
 
     def setUp(self):
@@ -123,6 +123,30 @@ class TransitionAuthorization(unittest.TestCase):
         for source, protocol in (("0.7.11", "1"), ("0.7.10", "1"), ("0.7.11-rc.24", "2")):
             self.run_shell(transition, dict(env, SOURCE=source, PROTOCOL=protocol), expected=1)
         document["transitions"][0]["source_protocol"] = 1
+        self.manifest.write_text(json.dumps(document))
+        self.validate(env, expected=1)
+
+    def test_managed_migration_does_not_authorize_automatic_offers(self):
+        env = dict(self.identity("stable"), APP_VERSION="0.7.13", PKG_VERSION="0.7.13-1",
+                   IMAGES_JSON="[]")
+        document = json.loads(self.run_shell(self.producer + "\n" + """
+            jq -n --argjson supported_openwrt "$SUPPORTED_OPENWRT" \
+                --argjson supported_targets "$SUPPORTED_TARGETS" \
+                --argjson transitions "$TRANSITIONS_JSON" \
+                --argjson managed_transitions "$MANAGED_TRANSITIONS_JSON" \
+                '{channel:"stable",images:[], $supported_openwrt,$supported_targets,$transitions,$managed_transitions}'
+            """, env))
+        self.manifest.write_text(json.dumps(document))
+        self.validate(env)
+        transition = """
+            . "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/update-lib.sh"
+            pr_transition_supported "$MANIFEST" "$SOURCE" "$PROTOCOL" "$MODE"
+            """
+        for source, protocol in (("0.7.9", "1"), ("0.7.10", "1"), ("0.7.11", "2"), ("0.7.12", "2")):
+            case = dict(env, SOURCE=source, PROTOCOL=protocol)
+            self.run_shell(transition, dict(case, MODE=""), expected=1)
+            self.run_shell(transition, dict(case, MODE="managed"))
+        document["transitions"] = document["managed_transitions"]
         self.manifest.write_text(json.dumps(document))
         self.validate(env, expected=1)
 
