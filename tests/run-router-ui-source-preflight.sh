@@ -242,6 +242,7 @@ run_test adopted-luci-rpc-rollback node tests/test-vpn-luci-adopted-apply.mjs ||
 run_test adopted-source-contracts node tests/test-xray-adopted-source-contracts.mjs || finish 1
 run_test xray-service-toggle sh tests/test-xray-service-toggle.sh || finish 1
 run_test xray-native-apply sh tests/test-xray-native-apply.sh || finish 1
+run_test xray-service-ownership sh tests/test-xray-service-ownership.sh || finish 1
 run_test vless-transports sh tests/test-vless-transports.sh || finish 1
 run_test subscription-security sh tests/test-subscription-security.sh || finish 1
 run_test vpn-maintenance-security sh tests/test-vpn-maintenance-security.sh || finish 1
@@ -251,6 +252,7 @@ run_test xray-mutation-callpaths sh tests/test-xray-mutation-callpaths.sh || fin
 run_test security-acl-boundaries sh tests/test-security-boundaries-0.7.11.sh || finish 1
 run_test async-success-contracts sh tests/test-async-success-contracts.sh || finish 1
 run_test updater-identity-contracts sh tests/test-vpn-hotfixes.sh || finish 1
+run_test updater-dependency-preflight sh tests/test-updater-dependency-preflight.sh || finish 1
 run_test updater-source-transactions sh tests/test-updater-source-contracts.sh || finish 1
 run_test updater-worker-locking sh tests/test-updater-worker-start.sh || finish 1
 run_test updater-operation-jobs sh tests/test-updater-operation-jobs.sh || finish 1

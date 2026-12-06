@@ -128,13 +128,6 @@ case "$action" in
 esac
 app="$(cat /usr/share/vpn-ui/version)"
 [ "$app" = 0.7.11 ] || fail "establish the published Router UI 0.7.11 baseline before this dependency operation"
-# Guard the handoff itself: an already-admitted 0.7.11 mutation can drain
-# before the dependency's service snapshot but can restart TProxy while it does.
-if vpn_guard_active dependency || nft list table inet xray_transparent >/dev/null 2>&1; then
-  vpn_guard_arm dependency || fail "could not protect forwarding during the published VPN handoff"
-fi
-legacy_gate_install /usr/sbin/vpn-ui "$update_root" /proc ||
-  fail "the published 0.7.11 VPN helper could not be serialized; let in-flight VPN operations finish and retry"
 wanted_sha="$(get "$base.$action.binary_sha256")"
 source_sha="$(get "$base.$source_role.binary_sha256")"
 current_hash=""
@@ -157,32 +150,13 @@ if [ -e "$guard_state" ] || [ -L "$guard_state" ]; then
     fail "a prior dependency operation requires its exact signed pair and conffile"
   case "$was_xray:$was_tproxy" in 0:0|1:0|0:1|1:1) ;; *) fail "invalid forwarding guard state" ;; esac
   guarded=true
-else
-  # A persisted guard without an operation record is a preparation interrupted
-  # before package mutation. The exact pre-mutation ELF check still applies.
-  was_xray=0
-  was_tproxy=0
-  xray_running && was_xray=1
-  nft list table inet xray_transparent >/dev/null 2>&1 && was_tproxy=1
 fi
 
 if [ "$installed" = "$wanted" ] && [ "$current_hash" = "$wanted_sha" ]; then
   replace=false
-  if [ "$guarded" = false ]; then
-    if [ "$was_tproxy" = 1 ]; then
-      transparent_running || fail "could not verify transparent forwarding after the legacy handoff"
-    fi
-    vpn_guard_clear dependency || fail "could not remove the guarded legacy handoff"
-    sync
-    if [ "$action" = upgrade ]; then
-      legacy_gate_record "$update_root" "$(sha "$candidate")" || fail "could not record the prepared migration"
-    else
-      legacy_gate_restore /usr/sbin/vpn-ui "$update_root" || fail "could not restore the published VPN helper"
-    fi
-    printf 'Xray %s already verified on %s\n' "$wanted" "$target"
-    exit 0
-  fi
 else
+  # A persisted guard without an operation record is a preparation interrupted
+  # before package mutation. The exact pre-mutation ELF check still applies.
   if [ "$guarded" = false ]; then
     [ "$installed" = "$source" ] && [ "$current_hash" = "$source_sha" ] ||
       fail "installed Xray is outside the signed upgrade/rollback pair"
@@ -210,18 +184,57 @@ if [ "$replace" = true ]; then
     [ "$projected_kib" -ge "$rollback_kib" ] || fail "overlay cannot reserve the exact Xray rollback"
   fi
 fi
-package_default_hash="$(tar -xzOf "$package" ./data.tar.gz |
-  tar -xzOf - ./etc/config/xray | sha256sum | awk '{print $1}')"
-printf '%s\n' "$package_default_hash" | grep -Eq '^[0-9a-f]{64}$' || fail "invalid package conffile"
+tar -xzOf "$package" ./data.tar.gz |
+  tar -xzOf - ./etc/config/xray > "$directory/default-xray" &&
+  [ -s "$directory/default-xray" ] || fail "invalid package conffile"
+package_default_hash="$(sha "$directory/default-xray")"
+rm "$directory/default-xray"
 clean_conffile_artifact() {
   [ ! -L "$pending" ] || return 1
   [ -e "$pending" ] || return 0
   safe_file "$pending" && [ "$(sha "$pending")" = "$1" ] && rm "$pending"
 }
+if [ "$guarded" = false ] && [ "$replace" = true ]; then
+  [ ! -e "$pending" ] && [ ! -L "$pending" ] || fail "resolve the existing Xray conffile artifact first"
+fi
+
+# Arm protection only after the current binary, signed rollback, conffile and
+# disk reservation have passed. Drain legacy writes before recording services.
+legacy_gate_ready /usr/sbin/vpn-ui "$update_root" ||
+  legacy_gate_original_valid /usr/sbin/vpn-ui ||
+  fail "the installed VPN helper is outside the supported migration"
+if vpn_guard_active dependency || nft list table inet xray_transparent >/dev/null 2>&1; then
+  vpn_guard_arm dependency || fail "could not protect forwarding during the published VPN handoff"
+fi
+legacy_gate_install /usr/sbin/vpn-ui "$update_root" /proc ||
+  fail "the published 0.7.11 VPN helper could not be serialized; let in-flight VPN operations finish and retry"
+safe_file "$config" && [ "$(sha "$config")" = "$config_before" ] ||
+  fail "Xray conffile changed during serialization"
+
 if [ "$guarded" = true ]; then
   clean_conffile_artifact "$package_default_hash" || fail "unexpected Xray conffile artifact"
 else
-  [ ! -e "$pending" ] && [ ! -L "$pending" ] || fail "resolve the existing Xray conffile artifact first"
+  was_xray=0
+  was_tproxy=0
+  xray_running && was_xray=1
+  nft list table inet xray_transparent >/dev/null 2>&1 && was_tproxy=1
+  [ "$(current_version)" = "$installed" ] && safe_file /usr/bin/xray &&
+    [ "$(sha /usr/bin/xray)" = "$current_hash" ] ||
+    fail "Xray executable changed during serialization"
+  if [ "$replace" = false ]; then
+    if [ "$was_tproxy" = 1 ]; then
+      transparent_running || fail "could not verify transparent forwarding after the legacy handoff"
+    fi
+    vpn_guard_clear dependency || fail "could not remove the guarded legacy handoff"
+    sync
+    if [ "$action" = upgrade ]; then
+      legacy_gate_record "$update_root" "$(sha "$candidate")" || fail "could not record the prepared migration"
+    else
+      legacy_gate_restore /usr/sbin/vpn-ui "$update_root" || fail "could not restore the published VPN helper"
+    fi
+    printf 'Xray %s already verified on %s\n' "$wanted" "$target"
+    exit 0
+  fi
 fi
 
 resuming="$guarded"

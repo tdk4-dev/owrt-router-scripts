@@ -424,6 +424,11 @@ mkdir -p "$WORK/bundle"
 tar -xzf "$RELEASE_DIR/luci-vpn-ui.tar.gz" -C "$WORK/bundle"
 BUNDLE="$WORK/bundle/luci-vpn-ui"
 [ -x "$BUNDLE/install.sh" ] || fail "bundle installer missing"
+grep -Fqx "TARGET_VERSION=$APP_VERSION" "$BUNDLE/install.sh" &&
+  grep -Fqx "TARGET_PACKAGE_VERSION='$PKG_VERSION'" "$BUNDLE/install.sh" &&
+  grep -Fqx "TRUSTED_KEY_ID='$EXPECTED_RELEASE_KEY_ID'" "$BUNDLE/install.sh" &&
+  grep -Fqx "TRUSTED_KEY_FINGERPRINT='$RELEASE_KEY_FINGERPRINT'" "$BUNDLE/install.sh" ||
+  fail "bundle installer version or trust pin was not rendered"
 for package in $PROJECT_PACKAGES; do
   cmp -s "$RELEASE_DIR/${package}_${PKG_VERSION}_all.ipk" \
     "$BUNDLE/bridge/${package}_${PKG_VERSION}_all.ipk" || fail "bundle IPK drift: $package"

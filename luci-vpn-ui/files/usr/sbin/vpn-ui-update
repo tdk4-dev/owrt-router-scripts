@@ -665,6 +665,28 @@ verify_update_manifest() {
     pr_verify_signature "$1" "$2" "$PR_TRUSTED_PUBLIC_KEY"
 }
 
+snapshot_source_rollback_key() {
+  local manifest="$1" signature="$2" key="$TXN_DIR/rollback/source-release.pub"
+  # Capture the key already authenticated for the installed source while the
+  # package-owned trust registry is still available.
+  atomic_from_stdin "$key" < "$PR_TRUSTED_PUBLIC_KEY" &&
+    verify_transaction_source_manifest "$manifest" "$signature"
+}
+
+verify_transaction_source_manifest() {
+  local manifest="$1" signature="$2" key="$TXN_DIR/rollback/source-release.pub"
+  local fingerprint
+  if [ ! -e "$key" ] && [ ! -L "$key" ]; then
+    verify_update_manifest "$manifest" "$signature" recovery
+    return $?
+  fi
+  regular_nonsymlink_file "$key" || return 1
+  fingerprint="$(pr_json_get "$manifest" '@.signing_key_fingerprint' '.signing_key_fingerprint // empty')"
+  [ -n "$fingerprint" ] &&
+    [ "$("${PR_USIGN_BIN:-usign}" -F -p "$key")" = "$fingerprint" ] &&
+    pr_verify_signature "$manifest" "$signature" "$key"
+}
+
 valid_transaction_id() {
   printf '%s\n' "$1" | grep -Eq '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$'
 }
@@ -1664,9 +1686,13 @@ restore_services() {
 }
 
 verify_source_package_set() {
-  local manifest="$1" signature="$2" directory="$3" index=0
+  local manifest="$1" signature="$2" directory="$3" trust="${4:-installed}" index=0
   local package filename size sha version architecture validator validator_sha core_ipk=""
-  verify_update_manifest "$manifest" "$signature" recovery || return 1
+  if [ "$trust" = rollback ]; then
+    verify_transaction_source_manifest "$manifest" "$signature" || return 1
+  else
+    verify_update_manifest "$manifest" "$signature" recovery || return 1
+  fi
   while [ "$index" -lt 3 ]; do
     package="$(pr_json_get "$manifest" "@.packages[$index].name" ".packages[$index].name // empty")"
     case "$index:$package" in
@@ -1705,6 +1731,9 @@ snapshot_ipk_source() {
   verify_source_package_set "$INSTALLED_MANIFEST" "$INSTALLED_SIGNATURE" "$previous_dir" || return 1
   cp "$INSTALLED_MANIFEST" "$TXN_DIR/rollback/source-manifest.json" &&
     cp "$INSTALLED_SIGNATURE" "$TXN_DIR/rollback/source-manifest.json.sig" &&
+    [ "$(pr_sha256 "$TXN_DIR/rollback/source-manifest.json")" = "$installed_hash" ] &&
+    snapshot_source_rollback_key "$TXN_DIR/rollback/source-manifest.json" \
+      "$TXN_DIR/rollback/source-manifest.json.sig" &&
     printf '%s\n' "$previous_dir" > "$TXN_DIR/rollback/source-known-good-path" || return 1
   J_ROLLBACK_BUNDLE_PATH="$previous_dir"
 }
@@ -1906,6 +1935,7 @@ legacy_source_validate() {
 }
 
 prepare_rollback() {
+  local guard_lib="${VPN_UI_MAINTENANCE_GUARD_LIB:-${ROOT_PREFIX}/usr/libexec/premier-router/maintenance-guard.sh}"
   mkdir -p "$TXN_DIR/rollback"
   protected_hashes "$TXN_DIR/rollback/protected.sha256" || return 1
   snapshot_protected_state || return 1
@@ -1913,6 +1943,13 @@ prepare_rollback() {
   cp "$SELF_PATH" "$TXN_DIR/rollback/source-supervisor" &&
     cp "$LIB" "$TXN_DIR/rollback/update-lib.sh" &&
     chmod 700 "$TXN_DIR/rollback/source-supervisor" "$TXN_DIR/rollback/update-lib.sh" || return 1
+  if [ -e "$guard_lib" ] || [ -L "$guard_lib" ]; then
+    regular_nonsymlink_file "$guard_lib" &&
+      atomic_from_stdin "$TXN_DIR/rollback/source-maintenance-guard.sh" < "$guard_lib" ||
+      return 1
+  elif [ -z "$ROOT_PREFIX" ] && ! command -v vpn_guard_arm >/dev/null 2>&1; then
+    return 1
+  fi
   if [ "$J_SOURCE_TYPE" = ipk ]; then
     snapshot_transparent_init_prestate || return 1
     snapshot_ipk_source || return 1
@@ -1934,6 +1971,38 @@ prepare_rollback() {
     chmod 600 "$VPN_UI_ROLLBACK_MARKER"
   fi
 }
+
+# Check the literal requirements in the authenticated 0.7.12 core package.
+# Running its preinst would be too late: opkg can remove the old core first.
+package_xray_preflight() (
+  local ipk="$1" work target key version hash installed binary receipt
+  case "${J_TARGET_APP_VERSION%%-rc.*}" in 0.7.12) ;; *) return 0 ;; esac
+  target="$(pr_detect_target)"
+  case "$target" in
+    x86/64) key=required_xray_amd64 ;;
+    mediatek/filogic) key=required_xray_arm64 ;;
+    *) return 1 ;;
+  esac
+  work="$(mktemp -d "$TXN_DIR/.xray-preflight.XXXXXX")" || return 1
+  trap 'rm -rf "$work"' EXIT
+  trap 'exit 1' HUP INT TERM
+  tar -xzOf "$ipk" ./control.tar.gz > "$work/control.tar.gz" &&
+    tar -xzOf "$work/control.tar.gz" ./preinst > "$work/preinst" || return 1
+  version="$(sed -n 's/^required_xray_version=//p' "$work/preinst")"
+  hash="$(sed -n "s/^$key=//p" "$work/preinst")"
+  [ "$version" = 26.11.9-r1 ] && [ "${#hash}" = 64 ] || return 1
+  case "$hash" in *[!0-9a-f]*) return 1 ;; esac
+  installed="$("$OPKG_BIN" status xray-core 2>/dev/null)" || return 1
+  printf '%s\n' "$installed" | grep -q '^Status:.* installed$' || return 1
+  [ "$(printf '%s\n' "$installed" | sed -n 's/^Version: //p')" = "$version" ] || return 1
+  binary="${ROOT_PREFIX}/usr/bin/xray"
+  regular_nonsymlink_file "$binary" && [ "$(pr_sha256 "$binary")" = "$hash" ] || return 1
+  if [ "$J_SOURCE_APP_VERSION" = 0.7.11 ] && [ "$J_TARGET_APP_VERSION" = 0.7.12 ]; then
+    receipt="$PERSIST_ROOT/legacy-vpn-ui-prepared"
+    regular_nonsymlink_file "$receipt" &&
+      [ "$(pr_read_first "$receipt")" = "$J_TARGET_MANIFEST_HASH" ] || return 1
+  fi
+)
 
 # A transactional update may replace only the project IPKs. Clean installs
 # and legacy operators provision missing OpenWrt dependencies separately.
@@ -2136,7 +2205,7 @@ restore_ipks() {
   [ -s "$manifest" ] || return 1
   source_dir="$(pr_read_first "$TXN_DIR/rollback/source-known-good-path")"
   [ "$source_dir" = "$KNOWN_GOOD/$(pr_sha256 "$manifest")" ] &&
-    verify_source_package_set "$manifest" "$manifest.sig" "$source_dir" || return 1
+    verify_source_package_set "$manifest" "$manifest.sig" "$source_dir" rollback || return 1
   while [ "$index" -lt 16 ]; do
     package="$(pr_json_get "$manifest" "@.packages[$index].name" ".packages[$index].name // empty")"
     [ -n "$package" ] || break
@@ -2155,7 +2224,7 @@ validate_ipk_source() {
   local manifest="$TXN_DIR/rollback/source-manifest.json" source_dir
   source_dir="$(pr_read_first "$TXN_DIR/rollback/source-known-good-path")"
   [ "$source_dir" = "$KNOWN_GOOD/$(pr_sha256 "$manifest")" ] &&
-    verify_source_package_set "$manifest" "$manifest.sig" "$source_dir" || return 1
+    verify_source_package_set "$manifest" "$manifest.sig" "$source_dir" rollback || return 1
   PREMIER_ROUTER_UPDATE_LIB="$LIB" \
   PREMIER_ROUTER_ROOT="$ROOT_PREFIX" \
   PREMIER_ROUTER_OPKG_BIN="$OPKG_BIN" \
@@ -2190,8 +2259,15 @@ quarantine_transaction() {
 
 rollback_guard_start() {
   local lib="${VPN_UI_MAINTENANCE_GUARD_LIB:-${ROOT_PREFIX}/usr/libexec/premier-router/maintenance-guard.sh}"
+  local retained="$TXN_DIR/rollback/source-maintenance-guard.sh"
+  if [ -e "$retained" ] || [ -L "$retained" ]; then
+    regular_nonsymlink_file "$retained" || return 1
+    lib="$retained"
+  fi
   if [ -r "$lib" ]; then
     . "$lib"
+  fi
+  if command -v vpn_guard_arm >/dev/null 2>&1; then
     if vpn_guard_active rollback || vpn_guard_active install ||
       service_is_running xray-transparent ||
       grep -Eq '^xray-transparent (true|false) true$' "$TXN_DIR/rollback/services"; then
@@ -2252,7 +2328,11 @@ transaction=$J_TRANSACTION_ID
 journal="\$base/\$transaction/state.json"
 [ -f "\$journal" ] && [ ! -L "\$journal" ] || exit 1
 case "\$(jsonfilter -i "\$journal" -e '@.state')" in
-  rollback_pending|rolling_back|rolled_back) ;;
+  applying|validating|committing|rollback_pending|rolling_back|rolled_back) ;;
+  snapshot_ready|failed_before_mutation|committed)
+    if [ "\$0" = "$ROLLBACK_BOOT_HOOK" ]; then rm -f "\$0"; fi
+    exit 0
+    ;;
   *) exit 0 ;;
 esac
 resume="\$base/\$transaction/rollback.sh"
@@ -2480,12 +2560,19 @@ apply_verified_assets() {
   set_state verified || return 31
   dependencies_installed "$manifest" "$TXN_DIR/downloads" ||
     fail_before_mutation 33 "install required OpenWrt dependencies before starting the transaction" || return $?
+  filename="$(pr_json_get "$manifest" '@.packages[0].filename' '.packages[0].filename // empty')"
+  package_xray_preflight "$TXN_DIR/downloads/$filename" ||
+    fail_before_mutation 33 "verify the signed Xray dependency and preparation receipt before updating" || return $?
   create_config_recovery ||
     fail_before_mutation 32 "OpenWrt configuration recovery archive creation failed" || return $?
   prepare_rollback ||
     fail_before_mutation 33 "exact application rollback preparation failed" || return $?
   set_state snapshot_ready || return 34
   test_boundary before-mutation || return 35
+  if [ "$J_SOURCE_TYPE" = ipk ]; then
+    rollback_boot_register ||
+      fail_before_mutation 33 "could not install independent boot recovery" || return $?
+  fi
   J_MUTATION_STARTED=true
   set_state applying || return 35
   install_packages "$manifest" "$TXN_DIR/downloads" || rc=36
@@ -2511,6 +2598,9 @@ apply_verified_assets() {
     commit_target "$TXN_DIR/downloads" "$manifest" "$signature" || rc=41
   fi
   if [ -z "${rc:-}" ]; then
+    if [ "$J_SOURCE_TYPE" = ipk ] && ! rollback_boot_clear; then
+      printf '%s\n' 'Independent boot recovery hook will be cleared on validation.' >> "$LOG_FILE"
+    fi
     printf 'Router UI %s committed. Configuration recovery: %s\n' \
       "$J_TARGET_APP_VERSION" "$J_BACKUP_PATH"
     printf 'Exact rollback: sh %s\n' "$TXN_DIR/rollback.sh"
@@ -2916,6 +3006,7 @@ recover_transaction() {
       J_ERROR_CODE=failed_before_mutation
       J_ERROR_MESSAGE='unfinished transaction stopped before mutation'
       set_state failed_before_mutation || rc=$?
+      [ "$state" != snapshot_ready ] || rollback_boot_clear || rc=84
       ;;
     applying|validating|committing)
       if target_state_validate candidate; then
@@ -2934,7 +3025,8 @@ recover_transaction() {
       elif target_metadata_verify && cleanup_compatibility &&
         cleanup_package_conffile_artifacts "$TXN_DIR/router-release-manifest.json" "$TXN_DIR/downloads" &&
         target_state_validate post-reboot &&
-        test_boundary post-reboot-validation; then
+        test_boundary post-reboot-validation &&
+        rollback_boot_clear; then
         J_NEEDS_REBOOT_VALIDATION=false
         set_state committed || rc=$?
         [ "$rc" = 0 ] && cleanup_successful_storage || true

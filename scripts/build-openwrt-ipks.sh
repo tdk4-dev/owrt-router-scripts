@@ -753,8 +753,11 @@ copy_file "$ROOT_DIR/luci-vpn-ui/files/usr/sbin/vpn-ui-update" "$CORE_ROOT/usr/s
 mkdir -p "$CORE_ROOT/usr/sbin"
 render_trust_script "$ROOT_DIR/install-router-ui-release.sh" \
   "$CORE_ROOT/usr/sbin/install-router-ui-release"
-copy_file "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/update-lib.sh" \
-  "$CORE_ROOT/usr/libexec/premier-router/update-lib.sh" 755
+update_lib="$CORE_ROOT/usr/libexec/premier-router/update-lib.sh"
+mkdir -p "$(dirname "$update_lib")"
+cat "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/update-lib.sh" \
+  "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/maintenance-guard.sh" > "$update_lib"
+chmod 755 "$update_lib"
 copy_file "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/candidate-validator" \
   "$CORE_ROOT/usr/libexec/premier-router/candidate-validator" 755
 copy_file "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/xray-overlay.uc" \

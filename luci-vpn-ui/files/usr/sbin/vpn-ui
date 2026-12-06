@@ -577,6 +577,7 @@ clear_verified_maintenance_guards() {
 
 discover_active_xray_config() {
   local proc_root tmp pid arg expect config found service_file count json_count
+  local service_pid="" pids=""
 
   ACTIVE_XRAY_CONFIG=""
   ACTIVE_XRAY_DISCOVERY_ERROR=""
@@ -591,6 +592,24 @@ discover_active_xray_config() {
   fi
 
   proc_root="${VPN_UI_PROC_ROOT:-${ROOT_PREFIX}/proc}"
+  # Installations with xray-exit-st control that procd service. Other Xray
+  # processes on the same router can belong to independent operator services.
+  if [ -x "${ROOT_PREFIX}/etc/init.d/xray-exit-st" ] && command -v ubus >/dev/null 2>&1; then
+    service_pid="$(ubus call service list '{"name":"xray-exit-st"}' 2>/dev/null |
+      jsonfilter -e "@['xray-exit-st'].instances[*].pid" 2>/dev/null || true)"
+  fi
+  if [ -n "$service_pid" ]; then
+    ACTIVE_XRAY_DISCOVERY_ERROR="could not prove the active Xray instance owned by xray-exit-st"
+    case "$service_pid" in 0|*[!0-9]*) return 1 ;; esac
+    case "$(readlink "$proc_root/$service_pid/exe" 2>/dev/null)" in
+      /usr/bin/xray|/usr/local/bin/xray-latest) ;;
+      *) return 1 ;;
+    esac
+    [ -r "$proc_root/$service_pid/cmdline" ] || return 1
+    pids="$service_pid"
+  else
+    pids="$(pidof xray-latest 2>/dev/null || true) $(pidof xray 2>/dev/null || true)"
+  fi
   tmp="$RUNTIME_WORK/xray-argv.$$"
   : > "$tmp" 2>/dev/null || tmp="$RUNTIME_WORK/xray-argv.$$"
   : > "$tmp" || {
@@ -598,7 +617,7 @@ discover_active_xray_config() {
     return 1
   }
 
-  for pid in $(pidof xray-latest 2>/dev/null || true) $(pidof xray 2>/dev/null || true); do
+  for pid in $pids; do
     [ -r "$proc_root/$pid/cmdline" ] || continue
     tr '\000' '\n' < "$proc_root/$pid/cmdline" > "$tmp.args" 2>/dev/null || continue
     expect=0
@@ -626,6 +645,10 @@ discover_active_xray_config() {
   done
   rm -f "$tmp.args"
 
+  if [ -n "$service_pid" ] && [ "$(awk 'NF {count++} END {print count+0}' "$tmp")" != 1 ]; then
+    rm -f "$tmp"
+    return 1
+  fi
   if [ ! -s "$tmp" ]; then
     for service_file in "${ROOT_PREFIX}/etc/init.d/xray-exit-st" "${ROOT_PREFIX}/etc/init.d/xray"; do
       [ -f "$service_file" ] || continue
@@ -663,6 +686,7 @@ discover_active_xray_config() {
     return 1
   }
   ACTIVE_XRAY_CONFIG="$found"
+  ACTIVE_XRAY_DISCOVERY_ERROR=""
 }
 
 require_native_ownership_readonly() {
