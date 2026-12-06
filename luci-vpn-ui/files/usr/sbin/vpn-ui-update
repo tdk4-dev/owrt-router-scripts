@@ -889,7 +889,9 @@ protected_path_list() {
     /usr/lib/opkg/status
   if [ "$J_INVOCATION" = managed ]; then
     managed_xray_paths
-    printf '%s\n' /etc/rc.d/S05premier-router-update-recovery /etc/premier-router/core-conffile-prestate
+    printf '%s\n' /etc/rc.d/S5premier-router-update-recovery \
+      /etc/rc.d/S05premier-router-update-recovery /etc/rc.d/K89premier-router-update-recovery \
+      /etc/premier-router/core-conffile-prestate
     [ ! -f "$TXN_DIR/rollback/openwrt-package-paths" ] || cat "$TXN_DIR/rollback/openwrt-package-paths"
   fi
   for package in $PR_PROJECT_PACKAGES; do

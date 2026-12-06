@@ -127,7 +127,7 @@ class TransitionAuthorization(unittest.TestCase):
         self.validate(env, expected=1)
 
     def test_managed_migration_does_not_authorize_automatic_offers(self):
-        env = dict(self.identity("stable"), APP_VERSION="0.7.13", PKG_VERSION="0.7.13-1",
+        env = dict(self.identity("stable"), APP_VERSION="0.7.13", PKG_VERSION="0.7.13-2",
                    IMAGES_JSON="[]")
         document = json.loads(self.run_shell(self.producer + "\n" + """
             jq -n --argjson supported_openwrt "$SUPPORTED_OPENWRT" \

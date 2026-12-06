@@ -7,7 +7,7 @@ BUILDER="$ROOT_DIR/scripts/build-openwrt-ipks.sh"
 app="$(sed -n '1p' "$ROOT_DIR/luci-vpn-ui/VERSION")"
 package="$(sed -n '1p' "$ROOT_DIR/luci-vpn-ui/PACKAGE_VERSION")"
 case "$app:$package" in
-  0.7.11:0.7.11-1|0.7.13:0.7.13-1|0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1) ;;
+  0.7.11:0.7.11-1|0.7.13:0.7.13-2|0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1) ;;
   *) exit 1 ;;
 esac
 [ "$(sed -n '1p' "$ROOT_DIR/luci-vpn-ui/files/usr/share/vpn-ui/version")" = "$app" ]
