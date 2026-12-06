@@ -65,7 +65,7 @@ OUT_ROOT="$TMP_ROOT/stage-root" IPK_DIR="$TMP_ROOT/ipk-a" \
   "$ROOT_DIR/scripts/stage-router-release.sh" >/dev/null
 if [ "$APP_VERSION" = 0.7.13 ]; then
   jq -e '
-    .app_version == "0.7.13" and .package_version == "0.7.13-3" and .images == [] and
+    .app_version == "0.7.13" and .package_version == "0.7.13-4" and .images == [] and
     .transitions == [] and any(.managed_transitions[];
       .source_version == "0.7.9" and .source_protocol == 1 and .mode == "compatibility-adapter")
   ' "$TMP_ROOT/release/router-release-manifest.json" >/dev/null

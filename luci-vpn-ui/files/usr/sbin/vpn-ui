@@ -366,7 +366,41 @@ trim_input() {
     sed -e 's/&amp;/\&/g' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'\'']//' -e 's/["'\'']$//'
 }
 
+# Return 1 when the selected service is stopped or unavailable. Return 2
+# when it claims an instance whose executable cannot be proved.
+running_xray_service_binary() {
+  local service="$1" pid exe
+  local proc_root="${VPN_UI_PROC_ROOT:-${ROOT_PREFIX}/proc}"
+  command -v ubus >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1 || return 1
+  pid="$(ubus call service list "{\"name\":\"$service\"}" 2>/dev/null |
+    jsonfilter -e "@['$service'].instances[*].pid" 2>/dev/null || true)"
+  [ -n "$pid" ] || return 1
+  case "$pid" in 0|*[!0-9]*) return 2 ;; esac
+  exe="$(readlink "$proc_root/$pid/exe" 2>/dev/null)" || return 2
+  case "$exe" in
+    /usr/bin/xray|/usr/local/bin/xray-latest) ;;
+    *) return 2 ;;
+  esac
+  [ -x "${ROOT_PREFIX}$exe" ] || return 2
+  printf '%s%s\n' "$ROOT_PREFIX" "$exe"
+}
+
+configured_xray_service_binary() {
+  local script="${ROOT_PREFIX}/etc/init.d/$1" exe
+  [ -f "$script" ] || return 1
+  exe="$(awk '
+    $1 == "procd_set_param" && $2 == "command" &&
+    ($3 == "/usr/bin/xray" || $3 == "/usr/local/bin/xray-latest") {
+      if (++count == 1) print $3
+    }
+    END { if (count != 1) exit 1 }
+  ' "$script")" || return 1
+  [ -x "${ROOT_PREFIX}$exe" ] || return 1
+  printf '%s%s\n' "$ROOT_PREFIX" "$exe"
+}
+
 detect_xray_paths() {
+  local lookup_status=0
   if [ -z "$XRAY_SERVICE" ]; then
     if [ -x "${ROOT_PREFIX}/etc/init.d/xray-exit-st" ]; then
       XRAY_SERVICE="xray-exit-st"
@@ -377,6 +411,13 @@ detect_xray_paths() {
 
   if [ -z "$XRAY_BIN" ] && [ -n "${VPN_UI_XRAY_BIN:-}" ]; then
     XRAY_BIN="$VPN_UI_XRAY_BIN"
+  fi
+  if [ -z "$XRAY_BIN" ]; then
+    XRAY_BIN="$(running_xray_service_binary "$XRAY_SERVICE")" || lookup_status=$?
+    [ "$lookup_status" -ne 2 ] || die_json "could not prove the managed Xray service executable"
+  fi
+  if [ -z "$XRAY_BIN" ]; then
+    XRAY_BIN="$(configured_xray_service_binary "$XRAY_SERVICE")" || XRAY_BIN=""
   fi
   if [ -z "$XRAY_BIN" ] && [ "$XRAY_SERVICE" = xray ] && [ -x "${ROOT_PREFIX}/usr/bin/xray" ]; then
     XRAY_BIN="${ROOT_PREFIX}/usr/bin/xray"

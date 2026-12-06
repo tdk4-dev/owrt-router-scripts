@@ -62,4 +62,32 @@ TEST_PROCD_SERVICE='{}'
 printf '%s\000' /usr/local/bin/xray-latest run -config /etc/xray/side.json \
   > "$VPN_UI_ROOT_PREFIX/proc/102/cmdline"
 expect_discovery_failure
+# Probe, config validation, and service activation must agree on the managed
+# runtime, even when another service still uses the former executable.
+mkdir -p "$VPN_UI_ROOT_PREFIX/usr/bin" "$VPN_UI_ROOT_PREFIX/usr/local/bin"
+for exe in usr/bin/xray usr/local/bin/xray-latest; do
+  printf '#!/bin/sh\nexit 0\n' > "$VPN_UI_ROOT_PREFIX/$exe"
+  chmod 700 "$VPN_UI_ROOT_PREFIX/$exe"
+done
+ln -sf /usr/bin/xray "$VPN_UI_ROOT_PREFIX/proc/101/exe"
+TEST_PROCD_SERVICE='{"xray-exit-st":{"instances":{"managed":{"pid":101}}},"md0_cascade_home":{"instances":{"other":{"pid":102}}}}'
+XRAY_BIN=""
+detect_xray_paths
+[ "$XRAY_BIN" = "$VPN_UI_ROOT_PREFIX/usr/bin/xray" ]
+[ "$(readlink "$VPN_UI_ROOT_PREFIX/proc/102/exe")" = /usr/local/bin/xray-latest ]
+
+# A stopped service may be validated against its declared fixed command.
+TEST_PROCD_SERVICE='{}'
+printf 'procd_set_param command /usr/bin/xray run -config /etc/xray/exit-st-cf.json\n' \
+  >> "$VPN_UI_ROOT_PREFIX/etc/init.d/xray-exit-st"
+XRAY_BIN=""
+detect_xray_paths
+[ "$XRAY_BIN" = "$VPN_UI_ROOT_PREFIX/usr/bin/xray" ]
+
+TEST_PROCD_SERVICE='{"xray-exit-st":{"instances":{"one":{"pid":101},"two":{"pid":102}}}}'
+(
+  XRAY_BIN=""
+  detect_xray_paths
+) > "$work/ambiguous-runtime.json"
+grep -Fq 'could not prove the managed Xray service executable' "$work/ambiguous-runtime.json"
 printf '%s\n' 'Xray ownership and ambiguous configuration checks passed'
