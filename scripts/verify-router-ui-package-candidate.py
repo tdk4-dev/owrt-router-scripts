@@ -16,6 +16,7 @@ TUPLES = {
     ("0.7.11-rc.24", "0.7.11~rc24-1", "candidate"),
     ("0.7.11", "0.7.11-1", "stable"),
     ("0.7.12", "0.7.12-1", "stable"),
+    ("0.7.13", "0.7.13-4", "stable"),
     ("0.7.12-rc.1", "0.7.12~rc1-1", "candidate"),
     ("0.7.12-rc.2", "0.7.12~rc2-1", "candidate"),
 }
@@ -85,6 +86,10 @@ def verify_package_only(release, identity):
         for arch in ("x86_64", "aarch64_cortex-a53"):
             for version in ("25.1.30-r1", "26.11.9-r1"):
                 dependency_assets.add(f"xray-core_{version}_{arch}.ipk")
+    if identity["app_version"] == "0.7.13":
+        dependency_assets = {"xray-dependency.json", "xray-dependency.json.sig"}
+        for arch in ("x86_64", "aarch64_cortex-a53"):
+            dependency_assets.add(f"xray-core_26.11.9-r1_{arch}.ipk")
     require(dependency_assets <= {p.name for p in files}, "missing Xray dependency asset")
     expected_ipks = expected | {name for name in dependency_assets if name.endswith(".ipk")}
     require({p.name for p in files if p.suffix == ".ipk"} == expected_ipks,

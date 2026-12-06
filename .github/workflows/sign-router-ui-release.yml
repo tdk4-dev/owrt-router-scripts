@@ -106,7 +106,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y jq cmake
           USIGN_INSTALL_DIR="$RUNNER_TEMP/bin" ./scripts/install-ci-usign.sh
-          if [ "$APP_VERSION" = 0.7.12 ]; then
+          if [ "$APP_VERSION" = 0.7.12 ] || [ "$APP_VERSION" = 0.7.13 ]; then
             ./scripts/prepare-pinned-xray-inputs.sh "$RUNNER_TEMP/xray-inputs"
           fi
       - name: Sign only retained canonical bytes with the derived production fingerprint
@@ -126,7 +126,7 @@ jobs:
           umask 077
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
-          if [ "$APP_VERSION" = 0.7.12 ]; then
+          if [ "$APP_VERSION" = 0.7.12 ] || [ "$APP_VERSION" = 0.7.13 ]; then
             export ROUTER_UI_XRAY_INPUT_DIR="$RUNNER_TEMP/xray-inputs"
           fi
           python3 scripts/verify-router-ui-package-candidate.py source \

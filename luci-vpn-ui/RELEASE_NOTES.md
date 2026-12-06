@@ -1,3 +1,11 @@
+# Premier Router 0.7.13
+
+This maintenance release retains the VLESS transport and XHTTP support from 0.7.12. It defines a signed, operator-initiated package migration for enrolled installations on 0.7.9, 0.7.10, 0.7.11 and 0.7.12. The administrator verifies the staged asset set and migrates a single router at a time. Public automatic offers remain disabled in the release manifest.
+
+The transaction validates the architecture, both signed manifests, the required Xray package, installed dependencies and free space. It saves the router’s actual Xray executable, package files and package metadata before replacement. The retained recovery entry point runs independently of the installed updater. The managed migration requires an off-router backup and wired or independent management access.
+
+See [Managed migration](../docs/router-ui-0.7.13-managed-migration.md) for staging, acceptance and recovery steps.
+
 # Router UI 0.7.12
 
 Application version `0.7.12`, opkg package version `0.7.12-1`. This is a

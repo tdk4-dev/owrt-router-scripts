@@ -12,6 +12,8 @@ fi
 APP_VERSION="$(sed -n '1p' "$ROOT_DIR/luci-vpn-ui/VERSION")"
 USIGN_BIN="${TEST_USIGN_BIN:-$(command -v usign || true)}"
 [ -x "$USIGN_BIN" ] || { printf 'usign is required for transaction tests\n' >&2; exit 1; }
+TEST_USIGN_BIN="$USIGN_BIN" sh "$ROOT_DIR/tests/test-updater-rollback-trust.sh"
+TEST_USIGN_BIN="$USIGN_BIN" sh "$ROOT_DIR/tests/test-legacy-bridge-contract.sh"
 UCODE_BIN="${TEST_UCODE_BIN:-$(command -v ucode || true)}"
 [ -x "$UCODE_BIN" ] || { printf 'ucode is required for adoption-aware transaction tests\n' >&2; exit 1; }
 export USIGN_BIN

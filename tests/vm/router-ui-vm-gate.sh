@@ -1013,14 +1013,15 @@ prepare_baseline_pack() {
 }
 
 run_old_worker_version() {
-  local version="$1"
+  local version="$1" manifest_sha
   VM_ACTIVE_VERSION="$version"
   case "$version" in 0.7.9|0.7.10) ;; *) fail "old-worker requires source 0.7.9 or 0.7.10" ;; esac
     disk="$WORK/old-worker-$version.qcow2"
     clone_disk "$WORK/baseline-$version.qcow2" "$disk" qcow2
     start_baseline_vm "$disk" "old-worker-$version"; record_measurement "old-worker-$version"
     before="$(guest protected-hash)"; usage_before="$(measure_stock)"
-    transaction="$(guest old-worker "$ORIGIN" "$version" "$CANDIDATE_APP_VERSION" | tail -n 1)"
+    manifest_sha="$(sha256sum "$RELEASE_DIR/router-release-manifest.json" | awk '{print $1}')"
+    transaction="$(guest old-worker "$ORIGIN" "$version" "$CANDIDATE_APP_VERSION" "$manifest_sha" | tail -n 1)"
     usage_candidate="$(measure_stock)"
     guest verify-target "$CANDIDATE_APP_VERSION" "$CANDIDATE_PACKAGE_VERSION" "$version" pending
     node "$ROOT_DIR/tests/vm/check-status-card.cjs" \
@@ -1033,10 +1034,10 @@ run_old_worker_version() {
     guest rollback "$transaction" "$version"; usage_rolled_back="$(measure_stock)"; normal_reboot
     [[ "$(sed -n '1p' < <("${ssh_base[@]}" cat /usr/share/vpn-ui/version))" = "$version" ]] || fail "old-worker rollback did not persist"
     usage_after="$(measure_stock)"
-    details="$(jq -cn --arg transaction "$transaction" --argjson before "$usage_before" \
+    details="$(jq -cn --arg transaction "$transaction" --arg manifest "$manifest_sha" --argjson before "$usage_before" \
       --argjson candidate "$usage_candidate" --argjson committed "$usage_committed" \
       --argjson rolled_back "$usage_rolled_back" --argjson after "$usage_after" \
-      '{transaction:$transaction,disk_before:$before,disk_candidate:$candidate,
+      '{transaction:$transaction,invocation:"auto",target_manifest_sha256:$manifest,disk_before:$before,disk_candidate:$candidate,
         disk_committed:$committed,disk_rolled_back:$rolled_back,disk_after_reboot:$after}')"
     record_result "$EVIDENCE_DIR/transition-results.jsonl" old-worker \
       "$version->$CANDIDATE_APP_VERSION->rollback" pass "$details"

@@ -10,7 +10,7 @@ printf '%s\n' "$ARTIFACT_ZIP_SHA256" | grep -Eq '^[0-9a-f]{64}$'
 [ "$SOURCE_SHA" = "$GITHUB_SHA" ]
 [ "$SOURCE_SHA" = "$(git rev-parse HEAD)" ]
 case "$APP_VERSION:$PACKAGE_VERSION:$RELEASE_CHANNEL" in
-  0.7.11-rc.24:0.7.11~rc24-1:candidate|0.7.11:0.7.11-1:stable|0.7.12:0.7.12-1:stable) ;;
+  0.7.11-rc.24:0.7.11~rc24-1:candidate|0.7.11:0.7.11-1:stable|0.7.12:0.7.12-1:stable|0.7.13:0.7.13-4:stable) ;;
   *) exit 1 ;;
 esac
 [ "$APP_VERSION" = "$(cat luci-vpn-ui/VERSION)" ]

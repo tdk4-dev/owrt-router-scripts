@@ -366,7 +366,41 @@ trim_input() {
     sed -e 's/&amp;/\&/g' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'\'']//' -e 's/["'\'']$//'
 }
 
+# Return 1 when the selected service is stopped or unavailable. Return 2
+# when it claims an instance whose executable cannot be proved.
+running_xray_service_binary() {
+  local service="$1" pid exe
+  local proc_root="${VPN_UI_PROC_ROOT:-${ROOT_PREFIX}/proc}"
+  command -v ubus >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1 || return 1
+  pid="$(ubus call service list "{\"name\":\"$service\"}" 2>/dev/null |
+    jsonfilter -e "@['$service'].instances[*].pid" 2>/dev/null || true)"
+  [ -n "$pid" ] || return 1
+  case "$pid" in 0|*[!0-9]*) return 2 ;; esac
+  exe="$(readlink "$proc_root/$pid/exe" 2>/dev/null)" || return 2
+  case "$exe" in
+    /usr/bin/xray|/usr/local/bin/xray-latest) ;;
+    *) return 2 ;;
+  esac
+  [ -x "${ROOT_PREFIX}$exe" ] || return 2
+  printf '%s%s\n' "$ROOT_PREFIX" "$exe"
+}
+
+configured_xray_service_binary() {
+  local script="${ROOT_PREFIX}/etc/init.d/$1" exe
+  [ -f "$script" ] || return 1
+  exe="$(awk '
+    $1 == "procd_set_param" && $2 == "command" &&
+    ($3 == "/usr/bin/xray" || $3 == "/usr/local/bin/xray-latest") {
+      if (++count == 1) print $3
+    }
+    END { if (count != 1) exit 1 }
+  ' "$script")" || return 1
+  [ -x "${ROOT_PREFIX}$exe" ] || return 1
+  printf '%s%s\n' "$ROOT_PREFIX" "$exe"
+}
+
 detect_xray_paths() {
+  local lookup_status=0
   if [ -z "$XRAY_SERVICE" ]; then
     if [ -x "${ROOT_PREFIX}/etc/init.d/xray-exit-st" ]; then
       XRAY_SERVICE="xray-exit-st"
@@ -377,6 +411,13 @@ detect_xray_paths() {
 
   if [ -z "$XRAY_BIN" ] && [ -n "${VPN_UI_XRAY_BIN:-}" ]; then
     XRAY_BIN="$VPN_UI_XRAY_BIN"
+  fi
+  if [ -z "$XRAY_BIN" ]; then
+    XRAY_BIN="$(running_xray_service_binary "$XRAY_SERVICE")" || lookup_status=$?
+    [ "$lookup_status" -ne 2 ] || die_json "could not prove the managed Xray service executable"
+  fi
+  if [ -z "$XRAY_BIN" ]; then
+    XRAY_BIN="$(configured_xray_service_binary "$XRAY_SERVICE")" || XRAY_BIN=""
   fi
   if [ -z "$XRAY_BIN" ] && [ "$XRAY_SERVICE" = xray ] && [ -x "${ROOT_PREFIX}/usr/bin/xray" ]; then
     XRAY_BIN="${ROOT_PREFIX}/usr/bin/xray"
@@ -577,6 +618,7 @@ clear_verified_maintenance_guards() {
 
 discover_active_xray_config() {
   local proc_root tmp pid arg expect config found service_file count json_count
+  local service_pid="" pids=""
 
   ACTIVE_XRAY_CONFIG=""
   ACTIVE_XRAY_DISCOVERY_ERROR=""
@@ -591,6 +633,24 @@ discover_active_xray_config() {
   fi
 
   proc_root="${VPN_UI_PROC_ROOT:-${ROOT_PREFIX}/proc}"
+  # Installations with xray-exit-st control that procd service. Other Xray
+  # processes on the same router can belong to independent operator services.
+  if [ -x "${ROOT_PREFIX}/etc/init.d/xray-exit-st" ] && command -v ubus >/dev/null 2>&1; then
+    service_pid="$(ubus call service list '{"name":"xray-exit-st"}' 2>/dev/null |
+      jsonfilter -e "@['xray-exit-st'].instances[*].pid" 2>/dev/null || true)"
+  fi
+  if [ -n "$service_pid" ]; then
+    ACTIVE_XRAY_DISCOVERY_ERROR="could not prove the active Xray instance owned by xray-exit-st"
+    case "$service_pid" in 0|*[!0-9]*) return 1 ;; esac
+    case "$(readlink "$proc_root/$service_pid/exe" 2>/dev/null)" in
+      /usr/bin/xray|/usr/local/bin/xray-latest) ;;
+      *) return 1 ;;
+    esac
+    [ -r "$proc_root/$service_pid/cmdline" ] || return 1
+    pids="$service_pid"
+  else
+    pids="$(pidof xray-latest 2>/dev/null || true) $(pidof xray 2>/dev/null || true)"
+  fi
   tmp="$RUNTIME_WORK/xray-argv.$$"
   : > "$tmp" 2>/dev/null || tmp="$RUNTIME_WORK/xray-argv.$$"
   : > "$tmp" || {
@@ -598,7 +658,7 @@ discover_active_xray_config() {
     return 1
   }
 
-  for pid in $(pidof xray-latest 2>/dev/null || true) $(pidof xray 2>/dev/null || true); do
+  for pid in $pids; do
     [ -r "$proc_root/$pid/cmdline" ] || continue
     tr '\000' '\n' < "$proc_root/$pid/cmdline" > "$tmp.args" 2>/dev/null || continue
     expect=0
@@ -626,6 +686,10 @@ discover_active_xray_config() {
   done
   rm -f "$tmp.args"
 
+  if [ -n "$service_pid" ] && [ "$(awk 'NF {count++} END {print count+0}' "$tmp")" != 1 ]; then
+    rm -f "$tmp"
+    return 1
+  fi
   if [ ! -s "$tmp" ]; then
     for service_file in "${ROOT_PREFIX}/etc/init.d/xray-exit-st" "${ROOT_PREFIX}/etc/init.d/xray"; do
       [ -f "$service_file" ] || continue
@@ -663,6 +727,7 @@ discover_active_xray_config() {
     return 1
   }
   ACTIVE_XRAY_CONFIG="$found"
+  ACTIVE_XRAY_DISCOVERY_ERROR=""
 }
 
 require_native_ownership_readonly() {
@@ -2003,7 +2068,8 @@ load_subscription_file() {
 decode_base64_file() {
   local source="$1" output="$2" normalized="$RUNTIME_WORK/sub-base64"
   local bytes
-  LC_ALL=C tr -d '[:space:]' < "$source" | tr '_-' '/+' > "$normalized" || return 1
+  # Some OpenWrt BusyBox builds treat POSIX classes in tr as literal text.
+  LC_ALL=C tr -d '\011\012\013\014\015\040' < "$source" | tr '_-' '/+' > "$normalized" || return 1
   bytes="$(wc -c < "$normalized")"
   case "$((bytes % 4))" in
     0) ;;
@@ -2929,6 +2995,48 @@ restore_transparent_state() {
   if [ "$expected" = true ]; then transparent_running; else ! transparent_running; fi
 }
 
+native_transparent_state_matches() {
+  if [ "$1" = true ]; then transparent_running; else ! transparent_running; fi
+}
+
+native_update_live_endpoint() (
+  local endpoint="$1" rules handles managed intercept
+  local tag='premier-router-selected-endpoint'
+  local lock_dir="${ROOT_PREFIX}/var/run"
+
+  is_ipv4 "$endpoint" || return 1
+  mkdir -p "$lock_dir" || return 1
+  exec 9>"$lock_dir/premier-xray-restart.lock" || return 1
+  flock -x 9 || return 1
+  transparent_running || return 1
+
+  # Only the selected profile's exemption belongs to this transaction.
+  # Retain earlier LAN policies, existing bypass set members, and auxiliary
+  # chains installed by other services in this table.
+  rules="$(nft -a list chain inet "$NFT_TABLE" tproxy_prerouting)" || return 1
+  handles="$(printf '%s\n' "$rules" | awk -v tag="$tag" '
+    index($0, "comment \"" tag "\"") {
+      if (++count > 1 || $(NF-1) != "handle" || $NF !~ /^[0-9]+$/) exit 1
+      managed=$NF
+    }
+    !intercept && / tproxy ip to :[0-9]+ / && $(NF-1) == "handle" && $NF ~ /^[0-9]+$/ {
+      intercept=$NF
+    }
+    END { if (!intercept) exit 1; print managed ":" intercept }
+  ')" || return 1
+  managed="${handles%%:*}"
+  intercept="${handles#*:}"
+  # If this is the first managed rule on a retained installation, leave its
+  # pre-existing bypass set untouched. Subsequent switches replace only this
+  # rule in one kernel transaction.
+  if [ -n "$managed" ]; then
+    set -- replace rule inet "$NFT_TABLE" tproxy_prerouting handle "$managed"
+  else
+    set -- insert rule inet "$NFT_TABLE" tproxy_prerouting position "$intercept"
+  fi
+  nft "$@" iifname '{ "br-lan", "tailscale0" }' ip daddr "$endpoint" counter return comment "\"$tag\""
+)
+
 overlay_test_boundary() {
   [ "${PREMIER_ROUTER_HOST_TEST:-0}" = 1 ] || return 0
   [ "${VPN_UI_TEST_ADOPT_FAIL_AFTER:-}" = "$1" ] || return 0
@@ -3326,13 +3434,19 @@ render_and_apply() {
     failure="Xray was started by a configuration-only operation"
   fi
   if [ -z "$failure" ]; then
-    restore_transparent_state "$transparent_was_running" ||
-      failure="transparent routing did not preserve its pre-state"
+    native_transparent_state_matches "$transparent_was_running" ||
+      failure="transparent routing changed during profile application"
   fi
   if [ -z "$failure" ]; then
     printf '%s\n' "$id" > "$transaction/selected.new" &&
       install_managed_file "$transaction/selected.new" "$SELECTED_FILE" 600 ||
       failure="selected VLESS profile state commit failed"
+  fi
+  # Make the atomic rule update last. A rejected nft transaction leaves the
+  # previous rule and all other policies in place for the rollback below.
+  if [ -z "$failure" ] && [ "$transparent_was_running" = true ]; then
+    native_update_live_endpoint "$P_VPS_IP" ||
+      failure="transparent selected-endpoint update failed"
   fi
 
   if [ -n "$failure" ]; then
@@ -3346,7 +3460,12 @@ render_and_apply() {
     else
       set_service_running_state "$XRAY_SERVICE" false || rollback_failed=1
     fi
-    restore_transparent_state "$transparent_was_running" || rollback_failed=1
+    if ! native_transparent_state_matches "$transparent_was_running"; then
+      # An independent teardown may already have removed policies we do not
+      # own. Recover the base stack, but do not claim exact restoration.
+      restore_transparent_state "$transparent_was_running" || true
+      rollback_failed=1
+    fi
     rm -rf "$transaction"
     if [ "$rollback_failed" = 0 ]; then
       die_json "$failure; exact Xray configuration, route, selection, daemon, and transparent-proxy pre-state restored"
@@ -4412,6 +4531,10 @@ cmd_apply_rules() {
 
 cmd_check() {
   local selected tmpcfg
+  # Generated validation uses temporary logs. The candidate can be checked
+  # before its boot service creates the live Xray log directory.
+  local XRAY_ACCESS_LOG="$RUNTIME_WORK/check-access.log"
+  local XRAY_ERROR_LOG="$RUNTIME_WORK/check-error.log"
 
   if adoption_state_load; then
     discover_active_xray_config || die_json "$ACTIVE_XRAY_DISCOVERY_ERROR"
