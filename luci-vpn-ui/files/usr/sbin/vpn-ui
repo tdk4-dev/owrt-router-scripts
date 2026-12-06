@@ -2954,6 +2954,48 @@ restore_transparent_state() {
   if [ "$expected" = true ]; then transparent_running; else ! transparent_running; fi
 }
 
+native_transparent_state_matches() {
+  if [ "$1" = true ]; then transparent_running; else ! transparent_running; fi
+}
+
+native_update_live_endpoint() (
+  local endpoint="$1" rules handles managed intercept
+  local tag='premier-router-selected-endpoint'
+  local lock_dir="${ROOT_PREFIX}/var/run"
+
+  is_ipv4 "$endpoint" || return 1
+  mkdir -p "$lock_dir" || return 1
+  exec 9>"$lock_dir/premier-xray-restart.lock" || return 1
+  flock -x 9 || return 1
+  transparent_running || return 1
+
+  # Only the selected profile's exemption belongs to this transaction.
+  # Retain earlier LAN policies, existing bypass set members, and auxiliary
+  # chains installed by other services in this table.
+  rules="$(nft -a list chain inet "$NFT_TABLE" tproxy_prerouting)" || return 1
+  handles="$(printf '%s\n' "$rules" | awk -v tag="$tag" '
+    index($0, "comment \"" tag "\"") {
+      if (++count > 1 || $(NF-1) != "handle" || $NF !~ /^[0-9]+$/) exit 1
+      managed=$NF
+    }
+    !intercept && / tproxy ip to :[0-9]+ / && $(NF-1) == "handle" && $NF ~ /^[0-9]+$/ {
+      intercept=$NF
+    }
+    END { if (!intercept) exit 1; print managed ":" intercept }
+  ')" || return 1
+  managed="${handles%%:*}"
+  intercept="${handles#*:}"
+  # If this is the first managed rule on a retained installation, leave its
+  # pre-existing bypass set untouched. Subsequent switches replace only this
+  # rule in one kernel transaction.
+  if [ -n "$managed" ]; then
+    set -- replace rule inet "$NFT_TABLE" tproxy_prerouting handle "$managed"
+  else
+    set -- insert rule inet "$NFT_TABLE" tproxy_prerouting position "$intercept"
+  fi
+  nft "$@" iifname '{ "br-lan", "tailscale0" }' ip daddr "$endpoint" counter return comment "\"$tag\""
+)
+
 overlay_test_boundary() {
   [ "${PREMIER_ROUTER_HOST_TEST:-0}" = 1 ] || return 0
   [ "${VPN_UI_TEST_ADOPT_FAIL_AFTER:-}" = "$1" ] || return 0
@@ -3351,13 +3393,19 @@ render_and_apply() {
     failure="Xray was started by a configuration-only operation"
   fi
   if [ -z "$failure" ]; then
-    restore_transparent_state "$transparent_was_running" ||
-      failure="transparent routing did not preserve its pre-state"
+    native_transparent_state_matches "$transparent_was_running" ||
+      failure="transparent routing changed during profile application"
   fi
   if [ -z "$failure" ]; then
     printf '%s\n' "$id" > "$transaction/selected.new" &&
       install_managed_file "$transaction/selected.new" "$SELECTED_FILE" 600 ||
       failure="selected VLESS profile state commit failed"
+  fi
+  # Make the atomic rule update last. A rejected nft transaction leaves the
+  # previous rule and all other policies in place for the rollback below.
+  if [ -z "$failure" ] && [ "$transparent_was_running" = true ]; then
+    native_update_live_endpoint "$P_VPS_IP" ||
+      failure="transparent selected-endpoint update failed"
   fi
 
   if [ -n "$failure" ]; then
@@ -3371,7 +3419,12 @@ render_and_apply() {
     else
       set_service_running_state "$XRAY_SERVICE" false || rollback_failed=1
     fi
-    restore_transparent_state "$transparent_was_running" || rollback_failed=1
+    if ! native_transparent_state_matches "$transparent_was_running"; then
+      # An independent teardown may already have removed policies we do not
+      # own. Recover the base stack, but do not claim exact restoration.
+      restore_transparent_state "$transparent_was_running" || true
+      rollback_failed=1
+    fi
     rm -rf "$transaction"
     if [ "$rollback_failed" = 0 ]; then
       die_json "$failure; exact Xray configuration, route, selection, daemon, and transparent-proxy pre-state restored"
