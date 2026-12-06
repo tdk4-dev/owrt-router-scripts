@@ -32,7 +32,7 @@ need() { command -v "$1" >/dev/null 2>&1 || fail "missing required command: $1";
 for tool in awk cmp cp date find grep gzip jq sed sha256sum sort tar wc "$USIGN_BIN"; do need "$tool"; done
 
 case "$APP_VERSION:$PKG_VERSION" in
-  0.7.13:0.7.13-2|0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1|0.7.11:0.7.11-*|0.7.11-rc.*:0.7.11~rc*-*) ;;
+  0.7.13:0.7.13-3|0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1|0.7.11:0.7.11-*|0.7.11-rc.*:0.7.11~rc*-*) ;;
   *) fail "unsupported Router UI release identity: $APP_VERSION / $PKG_VERSION" ;;
 esac
 case "$RELEASE_CHANNEL" in candidate|stable) ;; *) fail "unsupported release channel: $RELEASE_CHANNEL" ;; esac
@@ -272,10 +272,12 @@ fi
 SUPPORTED_OPENWRT='{"min":"24.10.0","max":"24.10.99"}'
 SUPPORTED_TARGETS='["x86/64","mediatek/filogic"]'
 MANAGED_TRANSITIONS_JSON='[]'
+MANAGED_REVISION_JSON='null'
 if [ "$APP_VERSION" = 0.7.13 ]; then
   [ "$RELEASE_CHANNEL" = stable ] && [ "$IMAGES_JSON" = '[]' ] ||
     fail "0.7.13 requires package-only stable-format artifacts"
   SUPPORTED_OPENWRT='{"min":"24.10.5","max":"24.10.8"}'
+  MANAGED_REVISION_JSON='{"source_package_version":"0.7.13-2","source_manifest_sha256":"f2833e4311e897931c5657e54bba41c42ad9958362897906145e477678521698"}'
   TRANSITIONS_JSON='[]'
   MANAGED_TRANSITIONS_JSON='[
     {"source_version":"0.7.9","source_protocol":1,"mode":"compatibility-adapter"},
@@ -330,6 +332,7 @@ jq -n \
   --argjson installed_manifest "$INSTALLED_MANIFEST_JSON" \
   --argjson transitions "$TRANSITIONS_JSON" \
   --argjson managed_transitions "$MANAGED_TRANSITIONS_JSON" \
+  --argjson managed_revision "$MANAGED_REVISION_JSON" \
   --argjson supported_openwrt "$SUPPORTED_OPENWRT" \
   --argjson supported_targets "$SUPPORTED_TARGETS" \
   --argjson images "$IMAGES_JSON" \
@@ -368,7 +371,7 @@ jq -n \
       reason:"the bundle embeds this signed manifest, so a self hash is impossible"
     },
     images:$images
-  } + (if ($managed_transitions | length) > 0 then {managed_transitions:$managed_transitions} else {} end)' |
+  } + (if ($managed_transitions | length) > 0 then {managed_transitions:$managed_transitions, managed_revision:$managed_revision} else {} end)' |
   jq -S . > "$MANIFEST"
 "$USIGN_BIN" -S -m "$MANIFEST" -s "$SIGNING_KEY" \
   -x "$RELEASE_DIR/router-release-manifest.json.sig"

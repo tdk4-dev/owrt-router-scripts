@@ -2027,7 +2027,8 @@ load_subscription_file() {
 decode_base64_file() {
   local source="$1" output="$2" normalized="$RUNTIME_WORK/sub-base64"
   local bytes
-  LC_ALL=C tr -d '[:space:]' < "$source" | tr '_-' '/+' > "$normalized" || return 1
+  # Some OpenWrt BusyBox builds treat POSIX classes in tr as literal text.
+  LC_ALL=C tr -d '\011\012\013\014\015\040' < "$source" | tr '_-' '/+' > "$normalized" || return 1
   bytes="$(wc -c < "$normalized")"
   case "$((bytes % 4))" in
     0) ;;

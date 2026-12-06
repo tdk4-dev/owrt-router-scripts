@@ -86,14 +86,17 @@ managed_xray_preflight() (
 
 managed_xray_apply() {
   local package="$1" core="$2" running enabled pending expected archive_default
+  # The subscription repair has no Xray changes when the signed dependency
+  # is already installed. Leave its existing services and package untouched.
+  if package_xray_preflight "$core"; then
+    return 0
+  fi
   read -r _ enabled running < "$TXN_DIR/rollback/xray-runtime" || return 1
   if grep -Eq '^xray-transparent (true|false) true$' "$TXN_DIR/rollback/services"; then
     vpn_guard_arm install || return 1
   fi
-  if ! package_xray_preflight "$core"; then
-    IPKG_NO_SCRIPT=1 "$OPKG_BIN" install --nodeps --force-reinstall "$package" >> "$LOG_FILE" 2>&1 ||
-      return 1
-  fi
+  IPKG_NO_SCRIPT=1 "$OPKG_BIN" install --nodeps --force-reinstall "$package" >> "$LOG_FILE" 2>&1 ||
+    return 1
   test_boundary after-xray-core || return 1
   package_xray_preflight "$core" || return 1
   archive_default="$TXN_DIR/rollback/xray-package-default"

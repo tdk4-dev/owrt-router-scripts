@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise release transition authorization without building historical packages."""
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -127,14 +128,15 @@ class TransitionAuthorization(unittest.TestCase):
         self.validate(env, expected=1)
 
     def test_managed_migration_does_not_authorize_automatic_offers(self):
-        env = dict(self.identity("stable"), APP_VERSION="0.7.13", PKG_VERSION="0.7.13-2",
+        env = dict(self.identity("stable"), APP_VERSION="0.7.13", PKG_VERSION="0.7.13-3",
                    IMAGES_JSON="[]")
         document = json.loads(self.run_shell(self.producer + "\n" + """
             jq -n --argjson supported_openwrt "$SUPPORTED_OPENWRT" \
                 --argjson supported_targets "$SUPPORTED_TARGETS" \
                 --argjson transitions "$TRANSITIONS_JSON" \
                 --argjson managed_transitions "$MANAGED_TRANSITIONS_JSON" \
-                '{channel:"stable",images:[], $supported_openwrt,$supported_targets,$transitions,$managed_transitions}'
+                --argjson managed_revision "$MANAGED_REVISION_JSON" \
+                '{channel:"stable",images:[], $supported_openwrt,$supported_targets,$transitions,$managed_transitions,$managed_revision}'
             """, env))
         self.manifest.write_text(json.dumps(document))
         self.validate(env)
@@ -149,6 +151,30 @@ class TransitionAuthorization(unittest.TestCase):
         document["transitions"] = document["managed_transitions"]
         self.manifest.write_text(json.dumps(document))
         self.validate(env, expected=1)
+
+    def test_managed_revision_requires_exact_installed_manifest_and_newer_package(self):
+        installed = self.manifest.with_name("installed.json")
+        installed.write_text(json.dumps({"app_version": "0.7.13", "package_version": "0.7.13-2"}))
+        revision = {"source_package_version": "0.7.13-2",
+                    "source_manifest_sha256": sha256(installed.read_bytes()).hexdigest()}
+        manifest = {"app_version": "0.7.13", "package_version": "0.7.13-3", "managed_revision": revision}
+        self.manifest.write_text(json.dumps(manifest))
+        env = dict(self.identity("stable"), PR_INSTALLED_MANIFEST_FILE=str(installed))
+        call = """
+            . "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/update-lib.sh"
+            pr_managed_revision_allowed "$MANIFEST"
+            """
+        self.run_shell(call, env)
+        for changes in ({"package_version": "0.7.13-1"},
+                        {"app_version": "0.7.14"},
+                        {"managed_revision": dict(revision, source_package_version="0.7.13-1")},
+                        {"managed_revision": dict(revision, source_manifest_sha256="0" * 64)},
+                        {"managed_revision": {}}):
+            self.manifest.write_text(json.dumps(dict(manifest, **changes)))
+            self.run_shell(call, env, expected=1)
+        self.manifest.write_text(json.dumps(manifest))
+        installed.write_text(installed.read_text() + "\n")
+        self.run_shell(call, env, expected=1)
 
     def test_rc22_hardware_source_requires_protocol2(self):
         runtime = '. "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/update-lib.sh"\n'
