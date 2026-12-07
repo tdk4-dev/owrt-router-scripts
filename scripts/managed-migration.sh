@@ -22,7 +22,8 @@ managed_flash_write() (
   while :; do
     free="$(filesystem_free_bytes "$TXN_DIR")" || exit 1
     [ "$free" -ge "$((floor + 1048576))" ] || exit 1
-    head -c 1048576 >> "$output" || exit 1
+    # BusyBox head can read past a chunk boundary on a non-seekable input.
+    dd bs=1048576 count=1 iflag=fullblock >> "$output" 2>/dev/null || exit 1
     sync || exit 1
     after="$(pr_size "$output")" || exit 1
     [ "$((after - before))" -ge 1048576 ] || exit 0

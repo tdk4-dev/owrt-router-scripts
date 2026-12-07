@@ -51,6 +51,18 @@ filesystem_free_bytes() {
   printf '%s\n' "$((stock_free_bytes - size * target_allocated / target_size))"
 }
 
+# Exercise the native writer on a deliberately non-seekable stream with
+# section boundaries that do not coincide with 1 MiB blocks.
+{
+  dd if=/dev/zero bs=513 count=2051 2>/dev/null
+  printf 'unaligned end marker\n'
+} > "$work/irregular-stream"
+{
+  dd if="$work/irregular-stream" bs=513 count=2003 2>/dev/null
+  dd if="$work/irregular-stream" bs=513 skip=2003 2>/dev/null
+} | managed_flash_write "$work/irregular-copy" 8388608
+cmp "$work/irregular-stream" "$work/irregular-copy"
+
 snapshot_protected_state
 [ "$ROOT_PREFIX/usr/bin/xray" -ef "$TXN_DIR/rollback/xray-original" ]
 [ "$(pr_size "$TXN_DIR/rollback/protected-state.tar.gz")" -lt 1048576 ]
