@@ -253,6 +253,7 @@ run_test security-acl-boundaries sh tests/test-security-boundaries-0.7.11.sh || 
 run_test async-success-contracts sh tests/test-async-success-contracts.sh || finish 1
 run_test updater-identity-contracts sh tests/test-vpn-hotfixes.sh || finish 1
 run_test updater-dependency-preflight sh tests/test-updater-dependency-preflight.sh || finish 1
+run_test rd23-constrained-overlay sh tests/test-rd23-compact-storage.sh || finish 1
 run_test updater-source-transactions sh tests/test-updater-source-contracts.sh || finish 1
 run_test updater-worker-locking sh tests/test-updater-worker-start.sh || finish 1
 run_test updater-operation-jobs sh tests/test-updater-operation-jobs.sh || finish 1

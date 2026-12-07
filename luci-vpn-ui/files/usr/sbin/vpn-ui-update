@@ -1498,7 +1498,10 @@ snapshot_legacy() {
     fi
   done < "$list"
   fingerprint_paths "$list" "$rollback/source.fingerprint" || return 1
-  if [ -s "$existing" ]; then
+  if [ -n "${MANAGED_TMP:-}" ]; then
+    managed_flash_store "$rollback/legacy-files.tar.gz" tar -czf - \
+      -C "${ROOT_PREFIX:-/}" -T "$existing" || return 1
+  elif [ -s "$existing" ]; then
     tar -czf "$rollback/legacy-files.tar.gz" -C "${ROOT_PREFIX:-/}" -T "$existing" ||
       return 1
     tar -tzf "$rollback/legacy-files.tar.gz" >/dev/null || return 1
@@ -1526,6 +1529,10 @@ protected_hashes() {
   ) > "$out"
 }
 
+managed_compact_transaction() {
+  [ "$J_INVOCATION" = managed ] && regular_nonsymlink_file "$TXN_DIR/compact-ubifs"
+}
+
 snapshot_protected_state() {
   local rollback="$TXN_DIR/rollback" list="$TXN_DIR/rollback/protected.paths.list"
   local validation_list="$TXN_DIR/rollback/protected-validation.paths.list"
@@ -1533,8 +1540,10 @@ snapshot_protected_state() {
   protected_path_list | LC_ALL=C sort -u > "$list" || return 1
   protected_validation_path_list | LC_ALL=C sort -u > "$validation_list" || return 1
   : > "$existing" || return 1
+  if managed_compact_transaction; then managed_compact_seal_xray || return 1; fi
   while IFS= read -r path; do
     [ -n "$path" ] || continue
+    if [ "$path" = /usr/bin/xray ] && managed_compact_transaction; then continue; fi
     if [ -e "${ROOT_PREFIX}${path}" ] || [ -L "${ROOT_PREFIX}${path}" ]; then
       rel="${path#/}"
       printf '%s\n' "$rel" >> "$existing" || return 1
@@ -1542,7 +1551,10 @@ snapshot_protected_state() {
   done < "$list"
   fingerprint_paths "$list" "$rollback/protected-source.fingerprint" || return 1
   fingerprint_paths "$validation_list" "$rollback/protected-validation-source.fingerprint" || return 1
-  if [ -s "$existing" ]; then
+  if [ -n "${MANAGED_TMP:-}" ]; then
+    managed_flash_store "$rollback/protected-state.tar.gz" tar -czf - \
+      -C "${ROOT_PREFIX:-/}" -T "$existing" || return 1
+  elif [ -s "$existing" ]; then
     tar -czf "$rollback/protected-state.tar.gz" -C "${ROOT_PREFIX:-/}" -T "$existing" || return 1
   else
     tar -czf "$rollback/protected-state.tar.gz" -T /dev/null || return 1
@@ -1565,6 +1577,7 @@ restore_protected_state() {
     rm -rf "${ROOT_PREFIX}${path}"
   done < "$rollback/protected.paths.list"
   tar -xzpf "$rollback/protected-state.tar.gz" -C "${ROOT_PREFIX:-/}" || return 1
+  if managed_compact_transaction; then managed_compact_restore_xray || return 1; fi
   current="$rollback/protected-restored.fingerprint"
   fingerprint_paths "$rollback/protected.paths.list" "$current"
   cmp -s "$rollback/protected-source.fingerprint" "$current"
@@ -1768,14 +1781,22 @@ create_config_recovery() {
   if [ -n "${VPN_UI_EXISTING_CONFIG_RECOVERY:-}" ]; then
     [ -s "$VPN_UI_EXISTING_CONFIG_RECOVERY" ] &&
       tar -tzf "$VPN_UI_EXISTING_CONFIG_RECOVERY" >/dev/null 2>&1 || return 1
-    ln "$VPN_UI_EXISTING_CONFIG_RECOVERY" "$archive" 2>/dev/null ||
-      cp "$VPN_UI_EXISTING_CONFIG_RECOVERY" "$archive" || return 1
+    if [ -n "${MANAGED_TMP:-}" ]; then
+      managed_flash_store "$archive" cat "$VPN_UI_EXISTING_CONFIG_RECOVERY" || return 1
+    else
+      ln "$VPN_UI_EXISTING_CONFIG_RECOVERY" "$archive" 2>/dev/null ||
+        cp "$VPN_UI_EXISTING_CONFIG_RECOVERY" "$archive" || return 1
+    fi
     printf '%s  %s\n' "$(pr_sha256 "$archive")" "$(basename "$archive")" > "$archive.sha256"
     J_BACKUP_PATH="$archive"
     return 0
   fi
   command -v "$SYSUPGRADE_BIN" >/dev/null 2>&1 || return 1
-  "$SYSUPGRADE_BIN" -b "$archive" >> "$LOG_FILE" 2>&1 || return 1
+  if [ -n "${MANAGED_TMP:-}" ]; then
+    managed_flash_store "$archive" "$SYSUPGRADE_BIN" -b - 2>> "$LOG_FILE" || return 1
+  else
+    "$SYSUPGRADE_BIN" -b "$archive" >> "$LOG_FILE" 2>&1 || return 1
+  fi
   [ -s "$archive" ] || return 1
   tar -tzf "$archive" >/dev/null 2>&1 || return 1
   printf '%s  %s\n' "$(pr_sha256 "$archive")" "$(basename "$archive")" > "$archive.sha256"
@@ -1840,6 +1861,11 @@ space_preflight() {
   local reservation="$TXN_DIR/reservation.json"
   derive_candidate_owned_paths "$assets" "$manifest" "$TXN_DIR/candidate.paths.list" \
     "$TXN_DIR/candidate.dirs.list" || return 1
+  if [ -n "${MANAGED_TMP:-}" ]; then
+    # The compact flash proof runs after the actual recovery files are sealed.
+    managed_compact_preflight "$3"
+    return $?
+  fi
   asset_bytes="$(find "$assets" "$TXN_DIR/downloads" -type f -exec wc -c {} \; 2>/dev/null |
     awk '{ total += $1 } END { print total + 0 }')"
   extraction_bytes="$(candidate_extraction_bytes "$assets" "$manifest")"
@@ -2430,6 +2456,10 @@ rollback_transaction() {
     set_error rollback protected_preimage_invalid "managed recovery archive failed verification"
     return 1
   fi
+  if managed_compact_transaction && ! managed_verify_xray_preimage; then
+    set_error rollback xray_preimage_invalid "stock-overlay Xray recovery inode failed verification"
+    return 1
+  fi
   rollback_guard_start || {
     set_error rollback forwarding_guard_failed "could not establish the persistent rollback forwarding guard"
     return 1
@@ -2447,6 +2477,10 @@ rollback_transaction() {
   J_ROLLBACK_STATUS=running
   set_state rolling_back || return 1
   [ -n "$ROOT_PREFIX" ] || sync
+  if managed_compact_transaction && ! managed_compact_xray_quiesce; then
+    set_error rollback xray_inode_in_use "package Xray still holds its executable during rollback"
+    return 1
+  fi
   if [ "$J_SOURCE_TYPE" = ipk ]; then
     restore_ipks || {
       J_ROLLBACK_STATUS=failed
@@ -2560,6 +2594,7 @@ fail_before_mutation() {
   J_ERROR_CODE="$code"
   J_ERROR_MESSAGE="$(pr_one_line "$message")"
   J_MUTATION_STARTED=false
+  if [ -n "${MANAGED_TMP:-}" ]; then managed_compact_discard_provisional; fi
   journal_write || true
   set_state failed_before_mutation || true
   return "$code"
@@ -2588,6 +2623,9 @@ apply_verified_assets() {
     return 0
   fi
   transaction_init "$manifest" "$invocation" || return 22
+  if [ -n "${MANAGED_TMP:-}" ]; then
+    : > "$TXN_DIR/compact-ubifs" || return 22
+  fi
   pr_manifest_validate "$manifest" "$key_id" "$J_SOURCE_APP_VERSION" "$J_SOURCE_UPDATER_PROTOCOL" \
     "$PR_TRUSTED_KEY_FINGERPRINT" "$invocation" ||
     fail_before_mutation 23 "signed manifest is incompatible with this source" || return $?
@@ -2607,7 +2645,7 @@ apply_verified_assets() {
     managed_prerequisites_plan "$manifest" "$assets" ||
       fail_before_mutation 33 "required OpenWrt dependencies or signed package prerequisites unavailable" || return $?
   fi
-  space_preflight "$assets" "$manifest" ||
+  space_preflight "$assets" "$manifest" "${xray_package:-}" ||
     fail_before_mutation 26 "calculated transaction reservation exceeds temporary or persistent free space" || return $?
   set_state preflight || return 27
   cp "$manifest" "$TXN_DIR/router-release-manifest.json" || return 29
@@ -2619,7 +2657,10 @@ apply_verified_assets() {
       cp "$assets/$filename" "$TXN_DIR/downloads/$filename" || return 29
   done
   if [ "$invocation" = managed ]; then
-    cp "$xray_package" "$assets/xray-dependency.json" "$assets/xray-dependency.json.sig"       "$TXN_DIR/downloads/" || return 29
+    cp "$assets/xray-dependency.json" "$assets/xray-dependency.json.sig" "$TXN_DIR/downloads/" || return 29
+    if [ -z "${MANAGED_TMP:-}" ]; then
+      cp "$xray_package" "$TXN_DIR/downloads/" || return 29
+    fi
   fi
   set_state downloaded || return 29
   manifest="$TXN_DIR/router-release-manifest.json"
@@ -2636,8 +2677,12 @@ apply_verified_assets() {
   filename="$(pr_json_get "$manifest" '@.packages[0].filename' '.packages[0].filename // empty')"
   core="$TXN_DIR/downloads/$filename"
   if [ "$invocation" = managed ]; then
-    xray_package="$(managed_xray_asset "$TXN_DIR/downloads" "$manifest")" &&
-      managed_xray_preflight "$xray_package" ||
+    if [ -n "${MANAGED_TMP:-}" ]; then
+      xray_package="$(managed_xray_asset "$assets" "$manifest")" || return 28
+    else
+      xray_package="$(managed_xray_asset "$TXN_DIR/downloads" "$manifest")" || return 28
+    fi
+    managed_xray_preflight "$xray_package" ||
       fail_before_mutation 33 "Xray package or exact per-device rollback is unsupported" || return $?
   else
     package_xray_preflight "$core" ||
@@ -2647,6 +2692,10 @@ apply_verified_assets() {
     fail_before_mutation 32 "OpenWrt configuration recovery archive creation failed" || return $?
   prepare_rollback ||
     fail_before_mutation 33 "exact application rollback preparation failed" || return $?
+  if [ -n "${MANAGED_TMP:-}" ]; then
+    managed_compact_xray_proof "$xray_package" "$manifest" "$TXN_DIR/downloads" ||
+      fail_before_mutation 26 "verified candidate and retained rollback do not fit the stock overlay" || return $?
+  fi
   set_state snapshot_ready || return 34
   test_boundary before-mutation || return 35
   if [ "$J_SOURCE_TYPE" = ipk ] || [ "$invocation" = managed ]; then
@@ -2656,8 +2705,13 @@ apply_verified_assets() {
   J_MUTATION_STARTED=true
   set_state applying || return 35
   if [ "$invocation" = managed ]; then
-    managed_prerequisites_apply && dependencies_installed "$manifest" "$TXN_DIR/downloads" &&
-      managed_xray_apply "$xray_package" "$core" || rc=42
+    if managed_compact_transaction; then
+      xray_package="$(managed_xray_asset "$assets" "$manifest")" || rc=42
+    fi
+    if [ -z "$rc" ]; then
+      managed_prerequisites_apply && dependencies_installed "$manifest" "$TXN_DIR/downloads" &&
+        managed_xray_apply "$xray_package" "$core" || rc=42
+    fi
   fi
   if [ -z "$rc" ]; then
     install_packages "$manifest" "$TXN_DIR/downloads" || rc=36
@@ -2996,13 +3050,25 @@ apply_worker() {
 
 apply_local() {
   local assets="${1:-}" manifest="${2:-}" signature="${3:-}"
-  local invocation="${4:-standalone}" delegate="${5:-no}" token rc=0
+  local invocation="${4:-standalone}" delegate="${5:-no}" token rc=0 MANAGED_TMP=""
   [ -d "$assets" ] && [ -s "$manifest" ] && [ -s "$signature" ] || return 82
   token="$(random_token)"
   lock_acquire "$token" || return 83
   LOCK_TOKEN="$token"
+  if [ "$invocation" = managed ] && managed_compact_supported; then
+    if ! MANAGED_TMP="$(mktemp -d /tmp/premier-managed.XXXXXX)"; then
+      lock_release "$token" || true
+      return 82
+    fi
+    trap 'rm -rf "$MANAGED_TMP"' EXIT
+    trap 'exit 1' HUP INT TERM
+  fi
   apply_verified_assets "$assets" "$manifest" "$signature" "$invocation" "$delegate" || rc=$?
   lock_release "$token" || true
+  if [ -n "$MANAGED_TMP" ]; then
+    rm -rf "$MANAGED_TMP"
+    trap - EXIT HUP INT TERM
+  fi
   return "$rc"
 }
 
@@ -3020,6 +3086,12 @@ cleanup_compatibility() {
 cleanup_successful_storage() {
   local active state_file state transaction keep_file="$PERSIST_ROOT/retained-manifests.$$"
   local kept=0 dir hash manifest
+  if managed_compact_transaction; then
+    # The compact transaction fits alongside existing recovery history.
+    # Only its own redundant packages can be released on successful boot.
+    find "$TXN_DIR/downloads" -mindepth 1 -maxdepth 1 -type f -exec rm -f {} \;
+    return $?
+  fi
   active="$(pr_read_first "$ACTIVE_FILE")"
   : > "$keep_file"
   [ -s "$INSTALLED_MANIFEST" ] && pr_sha256 "$INSTALLED_MANIFEST" >> "$keep_file"
@@ -3094,6 +3166,7 @@ recover_transaction() {
       J_ERROR_CLASS=recovery
       J_ERROR_CODE=failed_before_mutation
       J_ERROR_MESSAGE='unfinished transaction stopped before mutation'
+      if managed_compact_transaction; then managed_compact_discard_provisional; fi
       set_state failed_before_mutation || rc=$?
       [ "$state" != snapshot_ready ] || rollback_boot_clear || rc=84
       ;;

@@ -45,7 +45,7 @@ strict_trust_script_matches() {
 for tool in awk cmp find grep gzip jq sed sha256sum sort tar wc "$USIGN_BIN"; do need "$tool"; done
 
 case "$APP_VERSION:$PKG_VERSION" in
-  0.7.13:0.7.13-4|0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1|0.7.11:0.7.11-*|0.7.11-rc.*:0.7.11~rc*-*) ;;
+  0.7.13:0.7.13-4|0.7.13:0.7.13-5|0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1|0.7.11:0.7.11-*|0.7.11-rc.*:0.7.11~rc*-*) ;;
   *) fail "unsupported Router UI release identity: $APP_VERSION / $PKG_VERSION" ;;
 esac
 case "$RELEASE_CHANNEL" in candidate|stable) ;; *) fail "unsupported release channel: $RELEASE_CHANNEL" ;; esac
@@ -199,8 +199,10 @@ jq -e --arg version "$APP_VERSION" --arg package "$PKG_VERSION" \
 if [ "$APP_VERSION" = 0.7.13 ]; then
   jq -e '
     .channel == "stable" and .images == [] and .transitions == [] and
-    .managed_revision == {source_package_version:"0.7.13-3",
-      source_manifest_sha256:"7bdd5f826f05335badb3ea0309d76b32f113595b4e1f91c6f0cb93faf021aa03"} and
+    (if .package_version == "0.7.13-4" then
+      .managed_revision == {source_package_version:"0.7.13-3",
+        source_manifest_sha256:"7bdd5f826f05335badb3ea0309d76b32f113595b4e1f91c6f0cb93faf021aa03"}
+    else .managed_revision == null end) and
     .supported_targets == ["x86/64","mediatek/filogic"] and
     .supported_openwrt == {min:"24.10.5",max:"24.10.8"} and
     .managed_transitions == [

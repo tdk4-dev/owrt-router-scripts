@@ -251,6 +251,25 @@ Forbidden without publication approval:
 - marking a draft release as public
 - editing public release notes to claim stronger verification
 
+### Stock RD23 overlay budget
+
+- Supported stock-layout Xiaomi AX3000T / RD23 installations on
+  `mediatek/filogic` (ARM64) must complete the approved managed package
+  migration with approximately 32 MiB free on the existing UBIFS overlay.
+  Assess free space on an enrolled-style installation with Xray, package
+  metadata, configuration, trust, and recovery history already present.
+- All installer, dependency and recovery transaction changes must pass the
+  constrained ARM64 storage regression in source preflight and an exact
+  signed-byte hardware regression on stock RD23 before release. Record
+  actual peak persistent and temporary consumption and the minimum free
+  space in install, exact rollback, and interrupted-update reboot recovery.
+  The dedicated regression must also confirm the normal low-space refusal
+  before mutation when the verified transaction does not fit.
+- Preserve signature and package verification, the previous exact executable
+  and package set, and a self-contained reboot-persistent recovery path.
+  Do not delete previous recovery records, trust, or operator data to fit
+  the migration. Size budgets must reflect the real storage lifecycle.
+
 ## Required Release Assets
 
 Every distribution release should stage/publish:
