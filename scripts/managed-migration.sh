@@ -14,6 +14,34 @@ managed_compact_supported() {
     [ ! -L /etc/rc.d/S05premier-router-update-recovery ]
 }
 
+# The UBIFS buffered writer can reserve the uncompressed size in dirty pages
+# before writeback settles. Limit each native package write to synchronous
+# writeback on the verified stock overlay, then restore its original setting.
+managed_compact_opkg_install() (
+  if [ -n "$ROOT_PREFIX" ] && [ "${PREMIER_ROUTER_HOST_TEST:-0}" = 1 ]; then
+    exec "$OPKG_BIN" install "$@"
+  fi
+  local options
+  read_mount_options() {
+    awk '$5 == "/overlay" && / - ubifs \/dev\/ubi[0-9]+_[0-9]+ rw[, ]/ {
+      print $NF; found = 1
+    } END { exit !found }' /proc/self/mountinfo
+  }
+  options="$(read_mount_options)" || return 1
+  case ",$options," in
+    *,sync,*) exec "$OPKG_BIN" install "$@" ;;
+  esac
+  sync || return 1
+  mount -o remount,sync /overlay || return 1
+  trap 'rc=$?; trap - EXIT; sync || rc=1; mount -o remount,async /overlay || rc=1; exit "$rc"' EXIT
+  trap 'exit 1' HUP INT TERM
+  case ",$(read_mount_options)," in
+    *,sync,*) ;;
+    *) return 1 ;;
+  esac
+  "$OPKG_BIN" install "$@"
+)
+
 # Keep the existing 8 MiB minimum margin. Protect it even when a tar or a
 # filesystem probe writes more than expected. Use actual free blocks after
 # writeback instead of assuming that any particular compression ratio holds.
@@ -61,31 +89,90 @@ managed_compact_preflight() {
   [ "$temporary_free" -ge "$minimum" ] && [ "$memory_available" -ge "$minimum" ]
 }
 
+managed_compact_capsule() {
+  managed_compact_transaction && [ "$J_SOURCE_APP_VERSION" = 0.7.9.1 ]
+}
+
+managed_capsule_decoder_verified() {
+  local directory="$1"
+  regular_nonsymlink_file "$directory/xz" && [ -x "$directory/xz" ] &&
+    regular_nonsymlink_file "$directory/liblzma.so.5" &&
+    [ "$(pr_sha256 "$directory/xz")" = f267088a4e4797df3b2dc47d9bc56a408fed3b3fccb492d6ff75736ef80f2411 ] &&
+    [ "$(pr_sha256 "$directory/liblzma.so.5")" = ff3c957617d3ca8ccc44e9dece11aef897c3b9429336ce4b53254f3e99395f04 ]
+}
+
+managed_capsule_decode() {
+  local directory="$1"
+  regular_nonsymlink_file "$directory/xray.xz" && managed_capsule_decoder_verified "$directory" &&
+    LD_LIBRARY_PATH="$directory" "$directory/xz" --format=xz --memlimit-decompress=8MiB -dc "$directory/xray.xz"
+}
+
+managed_capsule_seal() (
+  local live="$1" input="${ROUTER_UI_LEGACY_XRAY_CAPSULE_DIR:-}" directory="$TXN_DIR/rollback/xray-capsule"
+  local digest available
+  [ -d "$input" ] && [ ! -L "$input" ] && managed_capsule_decoder_verified "$input" &&
+    regular_nonsymlink_file "$live" && regular_nonsymlink_file "$input/xray.xz" &&
+    [ "$(pr_size "$input/xray.xz")" -le 8388608 ] || return 1
+  # This legacy layout uses a normal root-owned executable. Verify the mode
+  # before choosing reconstruction rather than retaining the original inode.
+  [ "$(ls -ldn "$live" | awk '{print $1 ":" $3 ":" $4}')" = '-rwxr-xr-x:0:0' ] || return 1
+  digest="$(pr_sha256 "$live")" || return 1
+  [ "$digest" = 2aa50ecd52551b5de2260b5f55c081c33fe5dd1ca18ebe0e10e2208174986737 ] &&
+    [ "$(managed_capsule_decode "$input" | sha256sum | awk '{print $1}')" = "$digest" ] || return 1
+  available="$(filesystem_free_bytes "$TXN_DIR")" || return 1
+  [ "$available" -ge 9437184 ] && mkdir -m 700 "$directory" &&
+    cp -p "$input/xz" "$input/liblzma.so.5" "$directory/" || return 1
+  # Staging on the same UBIFS avoids carrying the capsule in RAM alongside
+  # the signed target IPK and avoids counting the same recovery bytes twice.
+  if ! ln "$input/xray.xz" "$directory/xray.xz" 2>/dev/null; then
+    [ "$available" -ge "$((9437184 + $(pr_size "$input/xray.xz")))" ] &&
+      managed_flash_store "$directory/xray.xz" cat "$input/xray.xz" || return 1
+  fi
+  sync
+)
+
 managed_compact_discard_provisional() {
   # These files belong only to the interrupted attempt. Its package mutation
   # was never armed, so the original runtime and older recovery are untouched.
   rm -f "$TXN_DIR/.xray-flash-probe" "$TXN_DIR/rollback/protected-state.tar.gz" \
     "$TXN_DIR/rollback/protected-state.sha256" "$TXN_DIR/rollback/legacy-files.tar.gz" \
-    "$TXN_DIR/rollback/xray-original"
+    "$TXN_DIR/rollback/xray-original" "$TXN_DIR/rollback/xray-capsule/xz" \
+    "$TXN_DIR/rollback/xray-capsule/liblzma.so.5" "$TXN_DIR/rollback/xray-capsule/xray.xz"
+  rmdir "$TXN_DIR/rollback/xray-capsule" 2>/dev/null || true
 }
 
 # Preserve the existing writable UBIFS inode without storing a second copy.
 # The live pathname is detached before opkg starts writing the new package.
 managed_compact_seal_xray() {
   local live="${ROOT_PREFIX}/usr/bin/xray" retained="$TXN_DIR/rollback/xray-original"
+  if managed_compact_capsule; then managed_capsule_seal "$live"; return $?; fi
   regular_nonsymlink_file "$live" && [ ! -e "$retained" ] && [ ! -L "$retained" ] &&
     ln "$live" "$retained" && [ "$live" -ef "$retained" ] && sync
 }
 
 managed_compact_detach_xray() {
   local live="${ROOT_PREFIX}/usr/bin/xray" retained="$TXN_DIR/rollback/xray-original"
-  [ "$live" -ef "$retained" ] && managed_verify_xray_preimage &&
-    rm "$live" && sync
+  if managed_compact_capsule; then
+    [ "$(pr_sha256 "$live")" = 2aa50ecd52551b5de2260b5f55c081c33fe5dd1ca18ebe0e10e2208174986737 ] || return 1
+  else
+    [ "$live" -ef "$retained" ] || return 1
+  fi
+  managed_verify_xray_preimage && rm "$live" && sync
 }
 
 managed_compact_restore_xray() (
   local retained="$TXN_DIR/rollback/xray-original" live="${ROOT_PREFIX}/usr/bin/xray"
   local replacement="$live.premier-recovery"
+  if managed_compact_capsule; then
+    if [ -e "$replacement" ] || [ -L "$replacement" ]; then
+      regular_nonsymlink_file "$replacement" && rm "$replacement" || exit 1
+    fi
+    managed_capsule_decode "$TXN_DIR/rollback/xray-capsule" |
+      managed_flash_write "$replacement" 8388608 || exit 1
+    [ "$(pr_sha256 "$replacement")" = 2aa50ecd52551b5de2260b5f55c081c33fe5dd1ca18ebe0e10e2208174986737 ] &&
+      chmod 0755 "$replacement" && sync && mv -f "$replacement" "$live" && sync
+    exit $?
+  fi
   regular_nonsymlink_file "$retained" || exit 1
   if [ -e "$replacement" ] || [ -L "$replacement" ]; then
     [ "$replacement" -ef "$retained" ] || exit 1
@@ -259,7 +346,8 @@ managed_xray_preflight() (
 )
 
 managed_xray_apply() {
-  local package="$1" core="$2" running enabled pending expected archive_default
+  local package="$1" core="$2" manifest="${3:-}" assets="${4:-}"
+  local running enabled pending expected archive_default
   # The subscription repair has no Xray changes when the signed dependency
   # is already installed. Leave its existing services and package untouched.
   if package_xray_preflight "$core"; then
@@ -271,12 +359,18 @@ managed_xray_apply() {
   fi
   set -- --nodeps --force-reinstall
   if managed_compact_transaction; then
-    managed_compact_xray_quiesce && managed_compact_detach_xray &&
-      managed_compact_xray_room "$package" before || return 1
-    set -- "$@" --force-space
+    managed_compact_xray_quiesce && managed_compact_detach_xray || return 1
+    if managed_compact_capsule; then
+      # The verified compressed recovery artifact is already durable and the
+      # boot rollback is armed. Prove allocation after freeing the old inode.
+      managed_compact_xray_proof "$package" "$manifest" "$assets" || return 1
+    fi
+    managed_compact_xray_room "$package" before || return 1
+    IPKG_NO_SCRIPT=1 managed_compact_opkg_install "$@" --force-space "$package" >> "$LOG_FILE" 2>&1 &&
+      managed_compact_xray_room "$package" after || return 1
+  else
+    IPKG_NO_SCRIPT=1 "$OPKG_BIN" install "$@" "$package" >> "$LOG_FILE" 2>&1 || return 1
   fi
-  IPKG_NO_SCRIPT=1 "$OPKG_BIN" install "$@" "$package" >> "$LOG_FILE" 2>&1 || return 1
-  if managed_compact_transaction; then managed_compact_xray_room "$package" after || return 1; fi
   test_boundary after-xray-core || return 1
   package_xray_preflight "$core" || return 1
   archive_default="$TXN_DIR/rollback/xray-package-default"
@@ -305,7 +399,13 @@ managed_xray_apply() {
 managed_prerequisites_plan() (
   local inputs="${ROUTER_UI_OPENWRT_ASSET_DIR:-}" manifest="$1" assets="$2"
   local work rollback="$TXN_DIR/rollback" arch repo name index record
-  local version filename size sha path field dep deps control
+  local version filename size sha path field dep deps control expected_kernel
+  local repositories='base packages'
+  local packages='zlib libelf1 libbpf1 ip-full libnetfilter-cttimeout1 libnetfilter-cthelper0 libnetfilter-queue1 conntrack coreutils coreutils-base64 coreutils-nohup flock'
+  if managed_compact_capsule; then
+    repositories="$repositories kmods"
+    packages="libnfnetlink0 kmod-nf-conntrack-netlink libnetfilter-conntrack3 $packages"
+  fi
   work="$(managed_prerequisite_dir)"
   dependencies_installed "$manifest" "$assets" && return 0
   [ -d "$inputs" ] && [ ! -L "$inputs" ] || return 1
@@ -315,7 +415,7 @@ managed_prerequisites_plan() (
     *) return 1 ;;
   esac
   mkdir "$work" || return 1
-  for repo in base packages; do
+  for repo in $repositories; do
     for filename in Packages Packages.sig; do
       path="$inputs/$repo/$filename"
       regular_nonsymlink_file "$path" &&
@@ -328,13 +428,13 @@ managed_prerequisites_plan() (
   : > "$work/package-order"
   : > "$rollback/openwrt-package-paths"
   set --
-  for name in zlib libelf1 libbpf1 ip-full libnetfilter-cttimeout1 libnetfilter-cthelper0 \
-    libnetfilter-queue1 conntrack coreutils coreutils-base64 coreutils-nohup flock; do
+  for name in $packages; do
     if "$OPKG_BIN" status "$name" | grep -q '^Status:.* installed$'; then
       continue
     fi
     case "$name" in
       zlib|libelf1|libbpf1|ip-full|flock) repo=base ;;
+      kmod-nf-conntrack-netlink) repo=kmods ;;
       *) repo=packages ;;
     esac
     index="$work/$repo.Packages"
@@ -366,6 +466,14 @@ VALUES
     deps="$(pr_ipk_field "$work/$filename" Depends | tr ',' '\n')"
     while IFS= read -r field; do
       dep="$(printf '%s\n' "$field" | awk '{$1=$1;print}')"
+      case "$name:$dep" in
+        'kmod-nf-conntrack-netlink:kernel (='*')')
+          expected_kernel="$(printf '%s\n' "$dep" | sed -n 's/^kernel (=\([0-9a-zA-Z._~-]*\))$/\1/p')"
+          [ -n "$expected_kernel" ] &&
+            [ "$("$OPKG_BIN" status kernel | sed -n 's/^Version: //p')" = "$expected_kernel" ] || return 1
+          dep=kernel
+          ;;
+      esac
       case "$dep" in ''|*[!0-9a-zA-Z+_.-]*) return 1 ;; esac
       "$OPKG_BIN" status "$dep" | grep -q '^Status:.* installed$' ||
         awk -v name="$dep" '$1 == name { found=1 } END { exit !found }' "$work/package-order" || return 1
@@ -388,7 +496,11 @@ VALUES
       case "$path" in
         ''|*/) continue ;;
         *..*|*[!a-zA-Z0-9_./+-]*) return 1 ;;
-        usr/lib/*|usr/libexec/*|usr/sbin/*|usr/bin/util-linux-flock) printf '/%s\n' "$path" ;;
+      esac
+      case "$name:$path" in
+        kmod-nf-conntrack-netlink:etc/modules.d/nf-conntrack-netlink|kmod-nf-conntrack-netlink:lib/modules/"$(uname -r)"/nf_conntrack_netlink.ko)
+          printf '/%s\n' "$path" ;;
+        *:usr/lib/*|*:usr/libexec/*|*:usr/sbin/*|*:usr/bin/util-linux-flock) printf '/%s\n' "$path" ;;
         *) return 1 ;;
       esac
     done < "$work/members.list" >> "$rollback/openwrt-package-paths" || return 1
@@ -424,8 +536,12 @@ managed_verify_xray_preimage() (
     fi
     [ "${#expected}" = 64 ] || return 1
     if [ "$path" = /usr/bin/xray ] && managed_compact_transaction; then
-      regular_nonsymlink_file "$rollback/xray-original" || return 1
-      actual="$(pr_sha256 "$rollback/xray-original")"
+      if managed_compact_capsule; then
+        actual="$(managed_capsule_decode "$rollback/xray-capsule" | sha256sum | awk '{print $1}')"
+      else
+        regular_nonsymlink_file "$rollback/xray-original" || return 1
+        actual="$(pr_sha256 "$rollback/xray-original")"
+      fi
     else
       actual="$(tar -xzOf "$rollback/protected-state.tar.gz" "${path#/}" | sha256sum | awk '{ print $1 }')"
     fi

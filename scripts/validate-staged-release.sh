@@ -45,7 +45,7 @@ strict_trust_script_matches() {
 for tool in awk cmp find grep gzip jq sed sha256sum sort tar wc "$USIGN_BIN"; do need "$tool"; done
 
 case "$APP_VERSION:$PKG_VERSION" in
-  0.7.13:0.7.13-4|0.7.13:0.7.13-5|0.7.13:0.7.13-6|0.7.13:0.7.13-7|0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1|0.7.11:0.7.11-*|0.7.11-rc.*:0.7.11~rc*-*) ;;
+  0.7.13:0.7.13-4|0.7.13:0.7.13-5|0.7.13:0.7.13-6|0.7.13:0.7.13-7|0.7.13:0.7.13-8|0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1|0.7.11:0.7.11-*|0.7.11-rc.*:0.7.11~rc*-*) ;;
   *) fail "unsupported Router UI release identity: $APP_VERSION / $PKG_VERSION" ;;
 esac
 case "$RELEASE_CHANNEL" in candidate|stable) ;; *) fail "unsupported release channel: $RELEASE_CHANNEL" ;; esac
@@ -203,13 +203,21 @@ if [ "$APP_VERSION" = 0.7.13 ]; then
       .managed_revision == {source_package_version:"0.7.13-3",
         source_manifest_sha256:"7bdd5f826f05335badb3ea0309d76b32f113595b4e1f91c6f0cb93faf021aa03"}
     else .managed_revision == null end) and
+    (if .package_version == "0.7.13-8" then
+      .managed_revisions == [
+        {source_package_version:"0.7.13-4",source_manifest_sha256:"9f3e660ce95a31c6c8da578e5b21da7df9eb697685e4e805ebd405934450365f"},
+        {source_package_version:"0.7.13-7",source_manifest_sha256:"6b581ef8bba8daf99656f2e26278f626907ef80901b64e297f6ce05c9a0d580d"}]
+    else .managed_revisions == null end) and
     .supported_targets == ["x86/64","mediatek/filogic"] and
     .supported_openwrt == {min:"24.10.5",max:"24.10.8"} and
-    .managed_transitions == [
+    .managed_transitions == ([
       {source_version:"0.7.9",source_protocol:1,mode:"compatibility-adapter"},
       {source_version:"0.7.10",source_protocol:1,mode:"rescue"},
       {source_version:"0.7.11",source_protocol:2,mode:"package-v2"},
-      {source_version:"0.7.12",source_protocol:2,mode:"package-v2"}]
+      {source_version:"0.7.12",source_protocol:2,mode:"package-v2"}] +
+      (if .package_version == "0.7.13-8" then
+        [{source_version:"0.7.9.1",source_protocol:1,mode:"verified-manual-rd23"}]
+      else [] end))
   ' "$MANIFEST" >/dev/null || fail "0.7.13 managed migration scope mismatch"
 elif [ "$APP_VERSION" = 0.7.12 ]; then
   jq -e '

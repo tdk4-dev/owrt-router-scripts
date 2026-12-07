@@ -1981,6 +1981,16 @@ legacy_source_validate() {
       [ -f "${ROOT_PREFIX}/www/luci-static/resources/view/status/include/35_vpn.js" ] &&
         [ -f "${ROOT_PREFIX}/www/luci-static/resources/view/status/include/_35_vpn.js" ]
       ;;
+    0.7.9.1)
+      [ "$J_INVOCATION:$J_SOURCE_UPDATER_PROTOCOL" = managed:1 ] &&
+        managed_compact_transaction && [ "$(pr_detect_target)" = mediatek/filogic ] &&
+        [ "$(pr_detect_openwrt_version)" = 24.10.5 ] &&
+        [ ! -e "$INSTALLED_MANIFEST" ] && [ ! -L "$INSTALLED_MANIFEST" ] &&
+        regular_nonsymlink_file "${ROOT_PREFIX}/usr/sbin/vpn-ui" &&
+        regular_nonsymlink_file "${ROOT_PREFIX}/usr/bin/xray" &&
+        [ "$(pr_sha256 "${ROOT_PREFIX}/usr/sbin/vpn-ui")" = 840c39614eaba79f6288baac722f29e7c598e82414e5b7d4f7429beb4360422d ] &&
+        [ "$(pr_sha256 "${ROOT_PREFIX}/usr/bin/xray")" = 2aa50ecd52551b5de2260b5f55c081c33fe5dd1ca18ebe0e10e2208174986737 ]
+      ;;
     0.7.10)
       [ -f "${ROOT_PREFIX}/www/luci-static/resources/view/status/include/35_vpn.js" ] &&
         [ ! -e "${ROOT_PREFIX}/www/luci-static/resources/view/status/include/_35_vpn.js" ]
@@ -2282,8 +2292,13 @@ restore_ipks() {
     package="$(pr_json_get "$manifest" "@.packages[$index].name" ".packages[$index].name // empty")"
     [ -n "$package" ] || break
     filename="$(pr_json_get "$manifest" "@.packages[$index].filename" ".packages[$index].filename // empty")"
-    "$OPKG_BIN" install --nodeps --force-downgrade --force-reinstall "$source_dir/$filename" \
-      >> "$LOG_FILE" 2>&1 || return 1
+    if managed_compact_transaction; then
+      managed_compact_opkg_install --nodeps --force-downgrade --force-reinstall "$source_dir/$filename" \
+        >> "$LOG_FILE" 2>&1 || return 1
+    else
+      "$OPKG_BIN" install --nodeps --force-downgrade --force-reinstall "$source_dir/$filename" \
+        >> "$LOG_FILE" 2>&1 || return 1
+    fi
     test_boundary "rollback-after-$package" || return 1
     index=$((index + 1))
   done
@@ -2630,7 +2645,7 @@ apply_verified_assets() {
     "$PR_TRUSTED_KEY_FINGERPRINT" "$invocation" ||
     fail_before_mutation 23 "signed manifest is incompatible with this source" || return $?
   if [ "$target_version" = "$source_version" ] &&
-    [ "$J_SOURCE_PACKAGE_VERSION" != "$(pr_json_get "$manifest" '@.managed_revision.source_package_version' '.managed_revision.source_package_version // empty')" ]; then
+    ! pr_managed_revision_allowed "$manifest" "$J_SOURCE_PACKAGE_VERSION"; then
     fail_before_mutation 23 "installed package version disagrees with the authorized source" || return $?
   fi
   set_state discovered || return 24
@@ -2692,7 +2707,7 @@ apply_verified_assets() {
     fail_before_mutation 32 "OpenWrt configuration recovery archive creation failed" || return $?
   prepare_rollback ||
     fail_before_mutation 33 "exact application rollback preparation failed" || return $?
-  if [ -n "${MANAGED_TMP:-}" ]; then
+  if [ -n "${MANAGED_TMP:-}" ] && ! managed_compact_capsule; then
     managed_compact_xray_proof "$xray_package" "$manifest" "$TXN_DIR/downloads" ||
       fail_before_mutation 26 "verified candidate and retained rollback do not fit the stock overlay" || return $?
   fi
@@ -2710,7 +2725,7 @@ apply_verified_assets() {
     fi
     if [ -z "$rc" ]; then
       managed_prerequisites_apply && dependencies_installed "$manifest" "$TXN_DIR/downloads" &&
-        managed_xray_apply "$xray_package" "$core" || rc=42
+        managed_xray_apply "$xray_package" "$core" "$manifest" "$TXN_DIR/downloads" || rc=42
     fi
   fi
   if [ -z "$rc" ]; then

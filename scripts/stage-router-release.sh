@@ -32,7 +32,7 @@ need() { command -v "$1" >/dev/null 2>&1 || fail "missing required command: $1";
 for tool in awk cmp cp date find grep gzip jq sed sha256sum sort tar wc "$USIGN_BIN"; do need "$tool"; done
 
 case "$APP_VERSION:$PKG_VERSION" in
-  0.7.13:0.7.13-4|0.7.13:0.7.13-5|0.7.13:0.7.13-6|0.7.13:0.7.13-7|0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1|0.7.11:0.7.11-*|0.7.11-rc.*:0.7.11~rc*-*) ;;
+  0.7.13:0.7.13-4|0.7.13:0.7.13-5|0.7.13:0.7.13-6|0.7.13:0.7.13-7|0.7.13:0.7.13-8|0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1|0.7.11:0.7.11-*|0.7.11-rc.*:0.7.11~rc*-*) ;;
   *) fail "unsupported Router UI release identity: $APP_VERSION / $PKG_VERSION" ;;
 esac
 case "$RELEASE_CHANNEL" in candidate|stable) ;; *) fail "unsupported release channel: $RELEASE_CHANNEL" ;; esac
@@ -273,6 +273,7 @@ SUPPORTED_OPENWRT='{"min":"24.10.0","max":"24.10.99"}'
 SUPPORTED_TARGETS='["x86/64","mediatek/filogic"]'
 MANAGED_TRANSITIONS_JSON='[]'
 MANAGED_REVISION_JSON='null'
+MANAGED_REVISIONS_JSON='[]'
 if [ "$APP_VERSION" = 0.7.13 ]; then
   [ "$RELEASE_CHANNEL" = stable ] && [ "$IMAGES_JSON" = '[]' ] ||
     fail "0.7.13 requires package-only stable-format artifacts"
@@ -286,6 +287,12 @@ if [ "$APP_VERSION" = 0.7.13 ]; then
     {"source_version":"0.7.10","source_protocol":1,"mode":"rescue"},
     {"source_version":"0.7.11","source_protocol":2,"mode":"package-v2"},
     {"source_version":"0.7.12","source_protocol":2,"mode":"package-v2"}]'
+  if [ "$PKG_VERSION" = 0.7.13-8 ]; then
+    MANAGED_REVISIONS_JSON='[
+      {"source_package_version":"0.7.13-4","source_manifest_sha256":"9f3e660ce95a31c6c8da578e5b21da7df9eb697685e4e805ebd405934450365f"},
+      {"source_package_version":"0.7.13-7","source_manifest_sha256":"6b581ef8bba8daf99656f2e26278f626907ef80901b64e297f6ce05c9a0d580d"}]'
+    MANAGED_TRANSITIONS_JSON="$(printf '%s' "$MANAGED_TRANSITIONS_JSON" | jq -c       '. + [{source_version:"0.7.9.1",source_protocol:1,mode:"verified-manual-rd23"}]')"
+  fi
 elif [ "$APP_VERSION" = 0.7.12 ]; then
   [ "$RELEASE_CHANNEL" = stable ] || fail "0.7.12 uses the stable manifest channel"
   [ "$IMAGES_JSON" = '[]' ] || fail "0.7.12 is package-only"
@@ -335,6 +342,7 @@ jq -n \
   --argjson transitions "$TRANSITIONS_JSON" \
   --argjson managed_transitions "$MANAGED_TRANSITIONS_JSON" \
   --argjson managed_revision "$MANAGED_REVISION_JSON" \
+  --argjson managed_revisions "$MANAGED_REVISIONS_JSON" \
   --argjson supported_openwrt "$SUPPORTED_OPENWRT" \
   --argjson supported_targets "$SUPPORTED_TARGETS" \
   --argjson images "$IMAGES_JSON" \
@@ -373,7 +381,7 @@ jq -n \
       reason:"the bundle embeds this signed manifest, so a self hash is impossible"
     },
     images:$images
-  } + (if ($managed_transitions | length) > 0 then {managed_transitions:$managed_transitions, managed_revision:$managed_revision} else {} end)' |
+  } + (if ($managed_transitions | length) > 0 then {managed_transitions:$managed_transitions, managed_revision:$managed_revision} else {} end) + (if ($managed_revisions | length) > 0 then {managed_revisions:$managed_revisions} else {} end)' |
   jq -S . > "$MANIFEST"
 "$USIGN_BIN" -S -m "$MANIFEST" -s "$SIGNING_KEY" \
   -x "$RELEASE_DIR/router-release-manifest.json.sig"

@@ -225,24 +225,35 @@ pr_transition_supported() {
 # Only an explicitly managed, signed package revision may replace a different
 # manifest for the same app version. Bind it to the exact installed release.
 pr_managed_revision_allowed() {
-  local manifest="$1" installed="${PR_INSTALLED_MANIFEST_FILE:-}" app old new from hash
+  local manifest="$1" installed="${PR_INSTALLED_MANIFEST_FILE:-}" app old new from hash have index=0
   [ -s "$installed" ] && [ ! -L "$installed" ] || return 1
   app="$(pr_json_get "$manifest" '@.app_version' '.app_version // empty')"
   [ "$app" = 0.7.13 ] &&
     [ "$(pr_json_get "$installed" '@.app_version' '.app_version // empty')" = "$app" ] || return 1
   old="$(pr_json_get "$installed" '@.package_version' '.package_version // empty')"
   new="$(pr_json_get "$manifest" '@.package_version' '.package_version // empty')"
-  from="$(pr_json_get "$manifest" '@.managed_revision.source_package_version' '.managed_revision.source_package_version // empty')"
-  hash="$(pr_json_get "$manifest" '@.managed_revision.source_manifest_sha256' '.managed_revision.source_manifest_sha256 // empty')"
+  [ "$#" -lt 2 ] || [ "$2" = "$old" ] || return 1
   pr_package_version_matches_app "$app" "$old" &&
     pr_package_version_matches_app "$app" "$new" &&
-    [ "$from" = "$old" ] &&
     printf '%s\n' "${old##*-}" "${new##*-}" | awk '
       !/^[1-9][0-9]*$/ || length > 6 { invalid=1 }
       NR == 1 { old=$0 }
       NR == 2 { new=$0 }
-      END { exit (invalid || NR != 2 || new+0 <= old+0) }' &&
-    [ "$hash" = "$(pr_sha256 "$installed")" ]
+      END { exit (invalid || NR != 2 || new+0 <= old+0) }' || return 1
+  have="$(pr_sha256 "$installed")" || return 1
+  # Older signed offers contain a single object. New offers enumerate only
+  # specifically qualified installed signed package identities.
+  from="$(pr_json_get "$manifest" '@.managed_revision.source_package_version' '.managed_revision.source_package_version // empty')"
+  hash="$(pr_json_get "$manifest" '@.managed_revision.source_manifest_sha256' '.managed_revision.source_manifest_sha256 // empty')"
+  [ "$from" != "$old" ] || [ "$hash" != "$have" ] || return 0
+  while [ "$index" -lt 16 ]; do
+    from="$(pr_json_get "$manifest" "@.managed_revisions[$index].source_package_version" ".managed_revisions[$index].source_package_version // empty")"
+    [ -n "$from" ] || break
+    hash="$(pr_json_get "$manifest" "@.managed_revisions[$index].source_manifest_sha256" ".managed_revisions[$index].source_manifest_sha256 // empty")"
+    [ "$from" != "$old" ] || [ "$hash" != "$have" ] || return 0
+    index=$((index + 1))
+  done
+  return 1
 }
 
 pr_manifest_validate() {
