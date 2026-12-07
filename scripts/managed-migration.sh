@@ -1,6 +1,180 @@
 #!/bin/sh
 # Included in the signed update library. A managed migration uses this device's
 # installed files as its Xray rollback source.
+# The compact transaction is selected only when the package destination and
+# recovery journal share the stock RD23 UBIFS overlay.
+managed_compact_supported() {
+  [ "$(pr_detect_target)" = mediatek/filogic ] && [ -z "$ROOT_PREFIX" ] &&
+    awk '$5 == "/overlay" && / - ubifs \/dev\/ubi[0-9]+_[0-9]+ rw[, ]/ { found = 1 }
+      END { exit !found }' /proc/self/mountinfo &&
+    [ "$(df -Pk "$PERSIST_ROOT" | awk 'NR == 2 { print $1 }')" = overlayfs:/overlay ] &&
+    [ "$(df -Pk /usr/bin | awk 'NR == 2 { print $1 }')" = overlayfs:/overlay ] &&
+    regular_nonsymlink_file /overlay/upper/usr/bin/xray &&
+    [ ! -e /etc/rc.d/S05premier-router-update-recovery ] &&
+    [ ! -L /etc/rc.d/S05premier-router-update-recovery ]
+}
+
+# Keep the existing 8 MiB minimum margin. Protect it even when a tar or a
+# filesystem probe writes more than expected. Use actual free blocks after
+# writeback instead of assuming that any particular compression ratio holds.
+managed_flash_write() (
+  local output="$1" floor="$2" before=0 after free
+  [ ! -e "$output" ] && [ ! -L "$output" ] || exit 1
+  : > "$output" || exit 1
+  while :; do
+    free="$(filesystem_free_bytes "$TXN_DIR")" || exit 1
+    [ "$free" -ge "$((floor + 1048576))" ] || exit 1
+    # BusyBox head can read past a chunk boundary on a non-seekable input.
+    dd bs=1048576 count=1 iflag=fullblock >> "$output" 2>/dev/null || exit 1
+    sync || exit 1
+    after="$(pr_size "$output")" || exit 1
+    [ "$((after - before))" -ge 1048576 ] || exit 0
+    before="$after"
+  done
+)
+
+managed_flash_store() (
+  local output="$1" status="$MANAGED_TMP/producer.status"
+  shift
+  rm -f "$status"
+  if ( "$@"; printf '%s\n' "$?" > "$status" ) |
+    managed_flash_write "$output" 8388608 &&
+    [ "$(pr_read_first "$status")" = 0 ]; then
+    exit 0
+  fi
+  rm -f "$output"
+  exit 1
+)
+
+managed_prerequisite_dir() {
+  printf '%s/openwrt\n' "${MANAGED_TMP:-$TXN_DIR/downloads}"
+}
+
+managed_compact_preflight() {
+  local package="$1" temporary_free memory_available minimum
+  temporary_free="$(filesystem_free_bytes /tmp)" || return 1
+  memory_available="$(awk '$1 == "MemAvailable:" { printf "%.0f\n", $2 * 1024 }' /proc/meminfo)" || return 1
+  case "$memory_available" in ''|*[!0-9]*) return 1 ;; esac
+  # opkg can materialize an inner archive in /tmp. The signed outer IPK has
+  # already been staged when this test runs.
+  minimum=$(($(pr_size "$package") + 12582912))
+  [ "$temporary_free" -ge "$minimum" ] && [ "$memory_available" -ge "$minimum" ]
+}
+
+managed_compact_discard_provisional() {
+  # These files belong only to the interrupted attempt. Its package mutation
+  # was never armed, so the original runtime and older recovery are untouched.
+  rm -f "$TXN_DIR/.xray-flash-probe" "$TXN_DIR/rollback/protected-state.tar.gz" \
+    "$TXN_DIR/rollback/protected-state.sha256" "$TXN_DIR/rollback/legacy-files.tar.gz" \
+    "$TXN_DIR/rollback/xray-original"
+}
+
+# Preserve the existing writable UBIFS inode without storing a second copy.
+# The live pathname is detached before opkg starts writing the new package.
+managed_compact_seal_xray() {
+  local live="${ROOT_PREFIX}/usr/bin/xray" retained="$TXN_DIR/rollback/xray-original"
+  regular_nonsymlink_file "$live" && [ ! -e "$retained" ] && [ ! -L "$retained" ] &&
+    ln "$live" "$retained" && [ "$live" -ef "$retained" ] && sync
+}
+
+managed_compact_detach_xray() {
+  local live="${ROOT_PREFIX}/usr/bin/xray" retained="$TXN_DIR/rollback/xray-original"
+  [ "$live" -ef "$retained" ] && managed_verify_xray_preimage &&
+    rm "$live" && sync
+}
+
+managed_compact_restore_xray() (
+  local retained="$TXN_DIR/rollback/xray-original" live="${ROOT_PREFIX}/usr/bin/xray"
+  local replacement="$live.premier-recovery"
+  regular_nonsymlink_file "$retained" || exit 1
+  if [ -e "$replacement" ] || [ -L "$replacement" ]; then
+    [ "$replacement" -ef "$retained" ] || exit 1
+  else
+    ln "$retained" "$replacement" || exit 1
+  fi
+  mv -f "$replacement" "$live" && sync
+)
+
+managed_compact_xray_proof() (
+  local package="$1" manifest="$2" assets="$3" probe="$TXN_DIR/.xray-flash-probe"
+  local source_manifest="$TXN_DIR/rollback/source-manifest.json" source_dir
+  local companion="$assets/xray-dependency.json" expected_size expected_sha
+  local forward rollback dependencies=0 file floor before during after
+  expected_size="$(pr_json_get "$companion" "@.packages['aarch64_cortex-a53'].upgrade.binary_size" '.packages["aarch64_cortex-a53"].upgrade.binary_size')" || exit 1
+  expected_sha="$(pr_json_get "$companion" "@.packages['aarch64_cortex-a53'].upgrade.binary_sha256" '.packages["aarch64_cortex-a53"].upgrade.binary_sha256')" || exit 1
+  forward="$(candidate_extraction_bytes "$TXN_DIR/downloads" "$manifest")" || exit 1
+  if [ "$J_SOURCE_TYPE" = ipk ]; then
+    source_dir="$(pr_read_first "$TXN_DIR/rollback/source-known-good-path")"
+    rollback="$(candidate_extraction_bytes "$source_dir" "$source_manifest")" || exit 1
+  else
+    rollback="$(gzip -dc "$TXN_DIR/rollback/legacy-files.tar.gz" | wc -c)" || exit 1
+  fi
+  for file in "$(managed_prerequisite_dir)"/*.ipk; do
+    [ -f "$file" ] || continue
+    dependencies=$((dependencies +
+      $(tar -xzOf "$file" ./data.tar.gz | gzip -dc | wc -c) +
+      $(tar -xzOf "$file" ./control.tar.gz | gzip -dc | wc -c)))
+  done
+  floor=$((8388608 + forward + rollback + dependencies))
+  before="$(filesystem_free_bytes "$TXN_DIR")" || exit 1
+  [ ! -e "$probe" ] && [ ! -L "$probe" ] || exit 1
+  trap 'rm -f "$probe"; sync' EXIT
+  trap 'exit 1' HUP INT TERM
+  tar -xzOf "$package" ./data.tar.gz | tar -xzOf - ./usr/bin/xray |
+    managed_flash_write "$probe" "$floor" || exit 1
+  [ "$(pr_size "$probe")" = "$expected_size" ] &&
+    [ "$(pr_sha256 "$probe")" = "$expected_sha" ] || exit 1
+  during="$(filesystem_free_bytes "$TXN_DIR")" || exit 1
+  rm -f "$probe" && sync || exit 1
+  after="$(filesystem_free_bytes "$TXN_DIR")" || exit 1
+  [ "$before" -gt "$during" ] && [ "$after" -ge "$((before - during + floor))" ] || exit 1
+  {
+    printf '{"mode":"compact-ubifs","working_floor_bytes":%s,' "$floor"
+    printf '"package_sha256":"%s",' "$(pr_sha256 "$package")"
+    printf '"free_before_probe_bytes":%s,"free_at_probe_peak_bytes":%s,' "$before" "$during"
+    printf '"probe_allocated_bytes":%s,"free_after_probe_bytes":%s,' "$((before - during))" "$after"
+    printf '"app_extraction_bytes":%s,"source_rollback_extraction_bytes":%s,' "$forward" "$rollback"
+    printf '"prerequisite_extraction_bytes":%s,"protected_archive_bytes":%s,"config_archive_bytes":%s}\n' \
+      "$dependencies" "$(pr_size "$TXN_DIR/rollback/protected-state.tar.gz")" \
+      "$(pr_size "$TXN_DIR/openwrt-configuration-recovery.tar.gz")"
+  } | atomic_from_stdin "$TXN_DIR/reservation.json" || exit 1
+)
+
+# opkg's Installed-Size is an uncompressed upper bound. For the one exact
+# Xray IPK on stock UBIFS, consume the stronger local allocation proof rather
+# than blocking on opkg's generic metadata. Recheck free space on both sides
+# of the write. Other packages keep opkg's own space check.
+managed_compact_xray_room() {
+  local package="$1" phase="$2" reservation="$TXN_DIR/reservation.json" floor allocated available
+  regular_nonsymlink_file "$reservation" &&
+    [ "$(pr_json_get "$reservation" '@.mode' '.mode')" = compact-ubifs ] &&
+    [ "$(pr_json_get "$reservation" '@.package_sha256' '.package_sha256')" = "$(pr_sha256 "$package")" ] ||
+    return 1
+  floor="$(pr_json_get "$reservation" '@.working_floor_bytes' '.working_floor_bytes')" || return 1
+  allocated="$(pr_json_get "$reservation" '@.probe_allocated_bytes' '.probe_allocated_bytes')" || return 1
+  case "$floor:$allocated" in *[!0-9:]*) return 1 ;; esac
+  [ -n "$floor" ] && [ -n "$allocated" ] && [ "$floor" -ge 8388608 ] && [ "$allocated" -gt 0 ] || return 1
+  sync || return 1
+  available="$(filesystem_free_bytes "$TXN_DIR")" || return 1
+  if [ "$phase" = before ]; then floor=$((floor + allocated)); fi
+  [ "$available" -ge "$floor" ]
+}
+
+# The flash proof holds the original executable and a candidate executable
+# simultaneously. Release the package service's running inode before opkg
+# replaces it, and before rollback restores the original. Independent Xray
+# services using a different executable retain their state.
+managed_compact_xray_quiesce() {
+  local link executable
+  if service_is_running xray; then
+    "${ROOT_PREFIX}/etc/init.d/xray" stop >> "$LOG_FILE" 2>&1 || return 1
+  fi
+  for link in /proc/[0-9]*/exe; do
+    executable="$(readlink "$link" 2>/dev/null)" || continue
+    case "$executable" in /usr/bin/xray|'/usr/bin/xray (deleted)') return 1 ;; esac
+  done
+}
+
 managed_xray_asset() {
   local assets="$1" manifest="$2" companion arch object package version size digest
   companion="$assets/xray-dependency.json"
@@ -75,12 +249,12 @@ managed_xray_preflight() (
   dir="$(mktemp -d "$TXN_DIR/.xray-package.XXXXXX")" || return 1
   trap 'rm -rf "$dir"' EXIT
   trap 'exit 1' HUP INT TERM
-  tar -xzOf "$package" ./data.tar.gz > "$dir/data.tar.gz" &&
-    tar -tzf "$dir/data.tar.gz" > "$dir/paths" || return 1
+  tar -xzOf "$package" ./data.tar.gz | tar -tzf - > "$dir/paths" || return 1
   expected="$(sed -e 's#^\./#/#' -e '/\/$/d' "$dir/paths" | LC_ALL=C sort)"
   [ "$expected" = "$(printf '%s\n' /etc/config/xray /etc/init.d/xray /etc/xray/config.json.example \
     /lib/upgrade/keep.d/xray-core /usr/bin/xray /usr/share/licenses/xray-core/LICENSE)" ] || return 1
-  tar -xzOf "$dir/data.tar.gz" ./etc/xray/config.json.example > "$dir/config.example" &&
+  tar -xzOf "$package" ./data.tar.gz |
+    tar -xzOf - ./etc/xray/config.json.example > "$dir/config.example" &&
     cmp -s "$dir/config.example" "${ROOT_PREFIX}/etc/xray/config.json.example"
 )
 
@@ -95,8 +269,14 @@ managed_xray_apply() {
   if grep -Eq '^xray-transparent (true|false) true$' "$TXN_DIR/rollback/services"; then
     vpn_guard_arm install || return 1
   fi
-  IPKG_NO_SCRIPT=1 "$OPKG_BIN" install --nodeps --force-reinstall "$package" >> "$LOG_FILE" 2>&1 ||
-    return 1
+  set -- --nodeps --force-reinstall
+  if managed_compact_transaction; then
+    managed_compact_xray_quiesce && managed_compact_detach_xray &&
+      managed_compact_xray_room "$package" before || return 1
+    set -- "$@" --force-space
+  fi
+  IPKG_NO_SCRIPT=1 "$OPKG_BIN" install "$@" "$package" >> "$LOG_FILE" 2>&1 || return 1
+  if managed_compact_transaction; then managed_compact_xray_room "$package" after || return 1; fi
   test_boundary after-xray-core || return 1
   package_xray_preflight "$core" || return 1
   archive_default="$TXN_DIR/rollback/xray-package-default"
@@ -124,8 +304,9 @@ managed_xray_apply() {
 # packages. Verify the retained indexes against the device's OpenWrt keys.
 managed_prerequisites_plan() (
   local inputs="${ROUTER_UI_OPENWRT_ASSET_DIR:-}" manifest="$1" assets="$2"
-  local work="$TXN_DIR/downloads/openwrt" rollback="$TXN_DIR/rollback" arch repo name index record
+  local work rollback="$TXN_DIR/rollback" arch repo name index record
   local version filename size sha path field dep deps control
+  work="$(managed_prerequisite_dir)"
   dependencies_installed "$manifest" "$assets" && return 0
   [ -d "$inputs" ] && [ ! -L "$inputs" ] || return 1
   case "$(pr_detect_target):$(uname -m)" in
@@ -224,7 +405,8 @@ VALUES
 )
 
 managed_prerequisites_apply() {
-  local work="$TXN_DIR/downloads/openwrt" name filename
+  local work name filename
+  work="$(managed_prerequisite_dir)"
   [ -e "$work/package-order" ] || return 0
   while read -r name filename; do
     "$OPKG_BIN" install --nodeps "$work/$filename" >> "$LOG_FILE" 2>&1 || return 1
@@ -241,7 +423,12 @@ managed_verify_xray_preimage() (
       continue
     fi
     [ "${#expected}" = 64 ] || return 1
-    actual="$(tar -xzOf "$rollback/protected-state.tar.gz" "${path#/}" | sha256sum | awk '{ print $1 }')"
+    if [ "$path" = /usr/bin/xray ] && managed_compact_transaction; then
+      regular_nonsymlink_file "$rollback/xray-original" || return 1
+      actual="$(pr_sha256 "$rollback/xray-original")"
+    else
+      actual="$(tar -xzOf "$rollback/protected-state.tar.gz" "${path#/}" | sha256sum | awk '{ print $1 }')"
+    fi
     [ "$actual" = "$expected" ] || return 1
   done
 )

@@ -131,12 +131,12 @@ class TransitionAuthorization(unittest.TestCase):
         env = dict(self.identity("stable"), APP_VERSION="0.7.13", PKG_VERSION="0.7.13-4",
                    IMAGES_JSON="[]")
         document = json.loads(self.run_shell(self.producer + "\n" + """
-            jq -n --argjson supported_openwrt "$SUPPORTED_OPENWRT" \
+            jq -n --arg package_version "$PKG_VERSION" --argjson supported_openwrt "$SUPPORTED_OPENWRT" \
                 --argjson supported_targets "$SUPPORTED_TARGETS" \
                 --argjson transitions "$TRANSITIONS_JSON" \
                 --argjson managed_transitions "$MANAGED_TRANSITIONS_JSON" \
                 --argjson managed_revision "$MANAGED_REVISION_JSON" \
-                '{channel:"stable",images:[], $supported_openwrt,$supported_targets,$transitions,$managed_transitions,$managed_revision}'
+                '{channel:"stable",images:[], $package_version,$supported_openwrt,$supported_targets,$transitions,$managed_transitions,$managed_revision}'
             """, env))
         self.manifest.write_text(json.dumps(document))
         self.validate(env)
@@ -151,6 +151,14 @@ class TransitionAuthorization(unittest.TestCase):
         document["transitions"] = document["managed_transitions"]
         self.manifest.write_text(json.dumps(document))
         self.validate(env, expected=1)
+
+        document["transitions"] = []
+        document["package_version"] = "0.7.13-5"
+        self.manifest.write_text(json.dumps(document))
+        self.validate(dict(env, PKG_VERSION="0.7.13-5"), expected=1)
+        document["managed_revision"] = None
+        self.manifest.write_text(json.dumps(document))
+        self.validate(dict(env, PKG_VERSION="0.7.13-5"))
 
     def test_managed_revision_requires_exact_installed_manifest_and_newer_package(self):
         installed = self.manifest.with_name("installed.json")

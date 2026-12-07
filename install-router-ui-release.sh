@@ -175,7 +175,16 @@ if [ -n "${ROUTER_UI_ASSET_DIR:-}" ]; then
     [ "${#size}" -le 8 ] && [ "$size" -le 16777216 ] || die "asset too large: $file"
     [ -f "$ROUTER_UI_ASSET_DIR/$file" ] && [ ! -L "$ROUTER_UI_ASSET_DIR/$file" ] ||
       die "missing managed migration asset $file"
-    head -c "$((size + 1))" "$ROUTER_UI_ASSET_DIR/$file" > "$ASSET_DIR/$file"
+    # A private /tmp asset directory can share this large verified IPK with
+    # our private work directory. Other filesystems use the bounded copy.
+    if [ "$arch" = aarch64_cortex-a53 ] &&
+      [ "$(df -Pk "$ROUTER_UI_ASSET_DIR" | awk 'NR == 2 { print $1 }')" = tmpfs ] &&
+      [ "$(LC_ALL=C ls -ldn "$ROUTER_UI_ASSET_DIR" | awk '{ print $1 ":" $3 }')" = drwx------:0 ] &&
+      ln "$ROUTER_UI_ASSET_DIR/$file" "$ASSET_DIR/$file" 2>/dev/null; then
+      :
+    else
+      head -c "$((size + 1))" "$ROUTER_UI_ASSET_DIR/$file" > "$ASSET_DIR/$file"
+    fi
     verify_file "$ASSET_DIR/$file" "$size" "$sha" || die "asset verification failed: $file"
   fi
   SUPERVISOR="$ASSET_DIR/$(jget "$MANIFEST" '@.transaction_supervisor.filename')"

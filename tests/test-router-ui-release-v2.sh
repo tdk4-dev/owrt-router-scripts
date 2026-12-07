@@ -64,8 +64,8 @@ OUT_ROOT="$TMP_ROOT/stage-root" IPK_DIR="$TMP_ROOT/ipk-a" \
   SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" USIGN_BIN="$USIGN_BIN" \
   "$ROOT_DIR/scripts/stage-router-release.sh" >/dev/null
 if [ "$APP_VERSION" = 0.7.13 ]; then
-  jq -e '
-    .app_version == "0.7.13" and .package_version == "0.7.13-4" and .images == [] and
+  jq -e --arg package_version "$(cat "$ROOT_DIR/luci-vpn-ui/PACKAGE_VERSION")" '
+    .app_version == "0.7.13" and .package_version == $package_version and .images == [] and
     .transitions == [] and any(.managed_transitions[];
       .source_version == "0.7.9" and .source_protocol == 1 and .mode == "compatibility-adapter")
   ' "$TMP_ROOT/release/router-release-manifest.json" >/dev/null

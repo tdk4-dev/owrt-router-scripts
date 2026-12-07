@@ -22,10 +22,17 @@ device. Set `ROUTER_UI_OPENWRT_ASSET_DIR` to that directory. The installer
 checks the feed signatures using OpenWrt's installed keys and adds only missing
 utilities covered by the same rollback journal.
 
-With the verified inputs under `/root/managed-0713`, run on the router as root.
+Stage the verified inputs in a root-only directory under `/tmp` (mode 0700).
+On stock RD23 this keeps the large Xray IPK out of flash, including while the
+installer verifies it. The previous writable Xray inode and configuration
+recovery are sealed locally before mutation. The installer probes real UBIFS
+allocation using the exact signed successor executable, then removes the probe
+and checks that the package and rollback working space remain available.
+If the probe refuses, preserve the earlier recovery directories and address
+the cause before retrying. Run the installer as root.
 
 ```sh
-cd /root/managed-0713
+cd /tmp/managed-0713
 ROUTER_UI_ASSET_DIR="$PWD" \
 ROUTER_UI_VERIFIED_MANIFEST="$PWD/router-release-manifest.json" \
 ROUTER_UI_VERIFIED_MANIFEST_SIGNATURE="$PWD/router-release-manifest.json.sig" \
