@@ -9,7 +9,9 @@ managed_compact_supported() {
       END { exit !found }' /proc/self/mountinfo &&
     [ "$(df -Pk "$PERSIST_ROOT" | awk 'NR == 2 { print $1 }')" = overlayfs:/overlay ] &&
     [ "$(df -Pk /usr/bin | awk 'NR == 2 { print $1 }')" = overlayfs:/overlay ] &&
-    regular_nonsymlink_file /overlay/upper/usr/bin/xray
+    regular_nonsymlink_file /overlay/upper/usr/bin/xray &&
+    [ ! -e /etc/rc.d/S05premier-router-update-recovery ] &&
+    [ ! -L /etc/rc.d/S05premier-router-update-recovery ]
 }
 
 # Keep the existing 8 MiB minimum margin. Protect it even when a tar or a
@@ -128,6 +130,7 @@ managed_compact_xray_proof() (
   [ "$before" -gt "$during" ] && [ "$after" -ge "$((before - during + floor))" ] || exit 1
   {
     printf '{"mode":"compact-ubifs","working_floor_bytes":%s,' "$floor"
+    printf '"package_sha256":"%s",' "$(pr_sha256 "$package")"
     printf '"free_before_probe_bytes":%s,"free_at_probe_peak_bytes":%s,' "$before" "$during"
     printf '"probe_allocated_bytes":%s,"free_after_probe_bytes":%s,' "$((before - during))" "$after"
     printf '"app_extraction_bytes":%s,"source_rollback_extraction_bytes":%s,' "$forward" "$rollback"
@@ -136,6 +139,26 @@ managed_compact_xray_proof() (
       "$(pr_size "$TXN_DIR/openwrt-configuration-recovery.tar.gz")"
   } | atomic_from_stdin "$TXN_DIR/reservation.json" || exit 1
 )
+
+# opkg's Installed-Size is an uncompressed upper bound. For the one exact
+# Xray IPK on stock UBIFS, consume the stronger local allocation proof rather
+# than blocking on opkg's generic metadata. Recheck free space on both sides
+# of the write. Other packages keep opkg's own space check.
+managed_compact_xray_room() {
+  local package="$1" phase="$2" reservation="$TXN_DIR/reservation.json" floor allocated available
+  regular_nonsymlink_file "$reservation" &&
+    [ "$(pr_json_get "$reservation" '@.mode' '.mode')" = compact-ubifs ] &&
+    [ "$(pr_json_get "$reservation" '@.package_sha256' '.package_sha256')" = "$(pr_sha256 "$package")" ] ||
+    return 1
+  floor="$(pr_json_get "$reservation" '@.working_floor_bytes' '.working_floor_bytes')" || return 1
+  allocated="$(pr_json_get "$reservation" '@.probe_allocated_bytes' '.probe_allocated_bytes')" || return 1
+  case "$floor:$allocated" in *[!0-9:]*) return 1 ;; esac
+  [ -n "$floor" ] && [ -n "$allocated" ] && [ "$floor" -ge 8388608 ] && [ "$allocated" -gt 0 ] || return 1
+  sync || return 1
+  available="$(filesystem_free_bytes "$TXN_DIR")" || return 1
+  if [ "$phase" = before ]; then floor=$((floor + allocated)); fi
+  [ "$available" -ge "$floor" ]
+}
 
 # The flash proof holds the original executable and a candidate executable
 # simultaneously. Release the package service's running inode before opkg
@@ -246,11 +269,14 @@ managed_xray_apply() {
   if grep -Eq '^xray-transparent (true|false) true$' "$TXN_DIR/rollback/services"; then
     vpn_guard_arm install || return 1
   fi
+  set -- --nodeps --force-reinstall
   if managed_compact_transaction; then
-    managed_compact_xray_quiesce && managed_compact_detach_xray || return 1
+    managed_compact_xray_quiesce && managed_compact_detach_xray &&
+      managed_compact_xray_room "$package" before || return 1
+    set -- "$@" --force-space
   fi
-  IPKG_NO_SCRIPT=1 "$OPKG_BIN" install --nodeps --force-reinstall "$package" >> "$LOG_FILE" 2>&1 ||
-    return 1
+  IPKG_NO_SCRIPT=1 "$OPKG_BIN" install "$@" "$package" >> "$LOG_FILE" 2>&1 || return 1
+  if managed_compact_transaction; then managed_compact_xray_room "$package" after || return 1; fi
   test_boundary after-xray-core || return 1
   package_xray_preflight "$core" || return 1
   archive_default="$TXN_DIR/rollback/xray-package-default"

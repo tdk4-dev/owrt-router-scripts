@@ -77,7 +77,21 @@ jq -e --argjson expected "$target_allocated" \
 [ ! -e "$TXN_DIR/.xray-flash-probe" ]
 [ ! -e "$TXN_DIR/downloads/candidate.ipk" ]
 
+managed_compact_xray_room "$work/candidate.ipk" before
+managed_compact_xray_room "$work/candidate.ipk" after
+cp "$work/candidate.ipk" "$work/mismatched.ipk"
+printf 'tampering' >> "$work/mismatched.ipk"
+if managed_compact_xray_room "$work/mismatched.ipk" before; then
+  printf 'An allocation receipt may authorize only its exact signed IPK\n' >&2
+  exit 1
+fi
+
+
 stock_free_bytes=$((18 * 1024 * 1024))
+if managed_compact_xray_room "$work/candidate.ipk" before; then
+  printf 'The immediate opkg check must reject a consumed reservation\n' >&2
+  exit 1
+fi
 if managed_compact_xray_proof "$work/candidate.ipk" "$work/manifest" "$TXN_DIR/downloads"; then
   printf 'Low flash space should refuse before mutation\n' >&2
   exit 1
