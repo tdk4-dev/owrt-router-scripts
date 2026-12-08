@@ -202,7 +202,10 @@ managed_compact_xray_proof() (
       $(tar -xzOf "$file" ./data.tar.gz | gzip -dc | wc -c) +
       $(tar -xzOf "$file" ./control.tar.gz | gzip -dc | wc -c)))
   done
-  floor=$((8388608 + forward + rollback + dependencies))
+  floor=$((8388608 + forward + rollback))
+  # The legacy capsule proof runs after prerequisite installation. The
+  # measured free blocks already account for those package writes.
+  if ! managed_compact_capsule; then floor=$((floor + dependencies)); fi
   before="$(filesystem_free_bytes "$TXN_DIR")" || exit 1
   [ ! -e "$probe" ] && [ ! -L "$probe" ] || exit 1
   if [ -n "$core" ] && package_xray_preflight "$core"; then
@@ -446,7 +449,7 @@ managed_prerequisites_plan() (
       continue
     fi
     case "$name" in
-      zlib|libelf1|libbpf1|ip-full|flock) repo=base ;;
+      zlib|libelf1|libbpf1|ip-full|flock|libnfnetlink0|libnetfilter-conntrack3) repo=base ;;
       kmod-nf-conntrack-netlink) repo=kmods ;;
       *) repo=packages ;;
     esac

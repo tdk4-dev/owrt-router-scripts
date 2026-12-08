@@ -1,5 +1,10 @@
 # Premier Router 0.7.13
 
+Package revision `0.7.13-9` keeps the installed Xray in place on stock RD23
+when the managed update requires the identical signed executable. The legacy
+RD23 migration reads the two conntrack libraries from the signed OpenWrt base
+index and counts installed prerequisites once in the flash budget.
+
 Package revision `0.7.13-8` avoids transient UBIFS exhaustion with synchronous
 package writes on the existing stock RD23 overlay. The managed migration accepts
 only the recorded signed `0.7.13-4` and `0.7.13-7` revision identities and the
