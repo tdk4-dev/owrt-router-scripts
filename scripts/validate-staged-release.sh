@@ -45,7 +45,7 @@ strict_trust_script_matches() {
 for tool in awk cmp find grep gzip jq sed sha256sum sort tar wc "$USIGN_BIN"; do need "$tool"; done
 
 case "$APP_VERSION:$PKG_VERSION" in
-  0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1|0.7.11:0.7.11-*|0.7.11-rc.*:0.7.11~rc*-*) ;;
+  0.7.13:0.7.13-4|0.7.13:0.7.13-5|0.7.13:0.7.13-6|0.7.13:0.7.13-7|0.7.13:0.7.13-8|0.7.13:0.7.13-9|0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1|0.7.11:0.7.11-*|0.7.11-rc.*:0.7.11~rc*-*) ;;
   *) fail "unsupported Router UI release identity: $APP_VERSION / $PKG_VERSION" ;;
 esac
 case "$RELEASE_CHANNEL" in candidate|stable) ;; *) fail "unsupported release channel: $RELEASE_CHANNEL" ;; esac
@@ -162,15 +162,19 @@ fi
 printf "DISTRIB_RELEASE='%s'\nDISTRIB_TARGET='x86/64'\n" "$OPENWRT_VERSION" > "$WORK/openwrt_release"
 source_version=0.7.10
 source_protocol=1
+transition_mode=
 if [ "${APP_VERSION%%-rc.*}" = 0.7.12 ]; then
   source_version=0.7.11
   source_protocol=2
+elif [ "$APP_VERSION" = 0.7.13 ]; then
+  source_version=0.7.9
+  transition_mode=managed
 fi
 PREMIER_ROUTER_HOST_TEST=1 PR_USIGN_BIN="$USIGN_BIN" \
   PR_OPENWRT_RELEASE_FILE="$WORK/openwrt_release" \
-  sh -c '. "$1"; pr_manifest_validate "$2" "$3" "$4" "$5"' sh \
+  sh -c '. "$1"; pr_manifest_validate "$2" "$3" "$4" "$5" "" "$6"' sh \
   "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/update-lib.sh" \
-  "$MANIFEST" "$EXPECTED_RELEASE_KEY_ID" "$source_version" "$source_protocol" ||
+  "$MANIFEST" "$EXPECTED_RELEASE_KEY_ID" "$source_version" "$source_protocol" "$transition_mode" ||
   fail "manifest semantic validation failed"
 
 jq -e --arg version "$APP_VERSION" --arg package "$PKG_VERSION" \
@@ -192,7 +196,33 @@ jq -e --arg version "$APP_VERSION" --arg package "$PKG_VERSION" \
   ([.packages[].install_order] == [1,2,3]) and
   ([.packages[].name] == ["premier-router-core","luci-app-premier-router","premier-router-setup"])
 ' "$MANIFEST" >/dev/null || fail "manifest authority fields mismatch"
-if [ "$APP_VERSION" = 0.7.12 ]; then
+if [ "$APP_VERSION" = 0.7.13 ]; then
+  jq -e '
+    .channel == "stable" and .images == [] and .transitions == [] and
+    (if .package_version == "0.7.13-4" then
+      .managed_revision == {source_package_version:"0.7.13-3",
+        source_manifest_sha256:"7bdd5f826f05335badb3ea0309d76b32f113595b4e1f91c6f0cb93faf021aa03"}
+    else .managed_revision == null end) and
+    (if (.package_version == "0.7.13-8" or .package_version == "0.7.13-9") then
+      .managed_revisions == ([
+        {source_package_version:"0.7.13-4",source_manifest_sha256:"9f3e660ce95a31c6c8da578e5b21da7df9eb697685e4e805ebd405934450365f"},
+        {source_package_version:"0.7.13-7",source_manifest_sha256:"6b581ef8bba8daf99656f2e26278f626907ef80901b64e297f6ce05c9a0d580d"}] +
+        (if .package_version == "0.7.13-9" then
+          [{source_package_version:"0.7.13-8",source_manifest_sha256:"72aeb26676791fb69271b7384094f88c8ad24cbd7197708514482cbe48d5fd79"}]
+        else [] end))
+    else .managed_revisions == null end) and
+    .supported_targets == ["x86/64","mediatek/filogic"] and
+    .supported_openwrt == {min:"24.10.5",max:"24.10.8"} and
+    .managed_transitions == ([
+      {source_version:"0.7.9",source_protocol:1,mode:"compatibility-adapter"},
+      {source_version:"0.7.10",source_protocol:1,mode:"rescue"},
+      {source_version:"0.7.11",source_protocol:2,mode:"package-v2"},
+      {source_version:"0.7.12",source_protocol:2,mode:"package-v2"}] +
+      (if (.package_version == "0.7.13-8" or .package_version == "0.7.13-9") then
+        [{source_version:"0.7.9.1",source_protocol:1,mode:"verified-manual-rd23"}]
+      else [] end))
+  ' "$MANIFEST" >/dev/null || fail "0.7.13 managed migration scope mismatch"
+elif [ "$APP_VERSION" = 0.7.12 ]; then
   jq -e '
     .channel == "stable" and .images == [] and
     .supported_targets == ["x86/64","mediatek/filogic"] and
@@ -315,13 +345,16 @@ for package in $PROJECT_PACKAGES; do
   index=$((index + 1))
 done
 expected_ipks=3
-if [ "$APP_VERSION" = 0.7.12 ]; then
-  expected_ipks=7
+if [ "$APP_VERSION" = 0.7.12 ] || [ "$APP_VERSION" = 0.7.13 ]; then
+  expected_ipks=5
+  [ "$APP_VERSION" != 0.7.12 ] || expected_ipks=7
   xray_manifest="$RELEASE_DIR/xray-dependency.json"
   "$USIGN_BIN" -q -V -p "$RELEASE_PUBLIC_KEY" -m "$xray_manifest" -x "$xray_manifest.sig" ||
     fail "Xray dependency signature invalid"
-  "$ROOT_DIR/scripts/render-xray-dependency-installer.sh" | cmp -s "$RELEASE_DIR/apply-xray-dependency.sh" - ||
-    fail "Xray dependency installer differs from the release source"
+  if [ "$APP_VERSION" = 0.7.12 ]; then
+    "$ROOT_DIR/scripts/render-xray-dependency-installer.sh" | cmp -s "$RELEASE_DIR/apply-xray-dependency.sh" - ||
+      fail "Xray dependency installer differs from the release source"
+  fi
   xray_lock="$ROOT_DIR/release/xray-core-lock.json"
   jq -e --arg manifest "$(sha256sum "$MANIFEST" | awk '{print $1}')" \
     --arg commit "$MANIFEST_COMMIT" --slurpfile lock "$xray_lock" '
@@ -332,6 +365,11 @@ if [ "$APP_VERSION" = 0.7.12 ]; then
   ' "$xray_manifest" >/dev/null || fail "Xray dependency provenance mismatch"
   for arch in x86_64 aarch64_cortex-a53; do
     for role in upgrade rollback; do
+      if [ "$APP_VERSION" = 0.7.13 ] && [ "$role" = rollback ]; then
+        jq -e --arg arch "$arch" '.packages[$arch] | has("rollback") | not' "$xray_manifest" >/dev/null ||
+          fail "managed migration requires a device-specific Xray rollback preimage"
+        continue
+      fi
       case "$role" in
         upgrade) version="$(jq -er .version "$xray_lock")" ;;
         rollback) version="$(jq -er .rollback_version "$xray_lock")" ;;
@@ -424,6 +462,11 @@ mkdir -p "$WORK/bundle"
 tar -xzf "$RELEASE_DIR/luci-vpn-ui.tar.gz" -C "$WORK/bundle"
 BUNDLE="$WORK/bundle/luci-vpn-ui"
 [ -x "$BUNDLE/install.sh" ] || fail "bundle installer missing"
+grep -Fqx "TARGET_VERSION=$APP_VERSION" "$BUNDLE/install.sh" &&
+  grep -Fqx "TARGET_PACKAGE_VERSION='$PKG_VERSION'" "$BUNDLE/install.sh" &&
+  grep -Fqx "TRUSTED_KEY_ID='$EXPECTED_RELEASE_KEY_ID'" "$BUNDLE/install.sh" &&
+  grep -Fqx "TRUSTED_KEY_FINGERPRINT='$RELEASE_KEY_FINGERPRINT'" "$BUNDLE/install.sh" ||
+  fail "bundle installer version or trust pin was not rendered"
 for package in $PROJECT_PACKAGES; do
   cmp -s "$RELEASE_DIR/${package}_${PKG_VERSION}_all.ipk" \
     "$BUNDLE/bridge/${package}_${PKG_VERSION}_all.ipk" || fail "bundle IPK drift: $package"

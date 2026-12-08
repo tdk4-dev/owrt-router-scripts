@@ -208,11 +208,12 @@ pr_target_supported() {
 }
 pr_transition_supported() {
   local manifest="$1" source_version="$2" source_protocol="$3"
-  local index=0 version protocol
+  local index=0 version protocol list=transitions
+  [ "${4:-}" != managed ] || list=managed_transitions
   while [ "$index" -lt 64 ]; do
-    version="$(pr_json_get "$manifest" "@.transitions[$index].source_version" ".transitions[$index].source_version // empty")"
+    version="$(pr_json_get "$manifest" "@.$list[$index].source_version" ".$list[$index].source_version // empty")"
     [ -n "$version" ] || break
-    protocol="$(pr_json_get "$manifest" "@.transitions[$index].source_protocol" ".transitions[$index].source_protocol // empty")"
+    protocol="$(pr_json_get "$manifest" "@.$list[$index].source_protocol" ".$list[$index].source_protocol // empty")"
     if [ "$version" = "$source_version" ] && [ "$protocol" = "$source_protocol" ]; then
       return 0
     fi
@@ -221,9 +222,43 @@ pr_transition_supported() {
   return 1
 }
 
+# Only an explicitly managed, signed package revision may replace a different
+# manifest for the same app version. Bind it to the exact installed release.
+pr_managed_revision_allowed() {
+  local manifest="$1" installed="${PR_INSTALLED_MANIFEST_FILE:-}" app old new from hash have index=0
+  [ -s "$installed" ] && [ ! -L "$installed" ] || return 1
+  app="$(pr_json_get "$manifest" '@.app_version' '.app_version // empty')"
+  [ "$app" = 0.7.13 ] &&
+    [ "$(pr_json_get "$installed" '@.app_version' '.app_version // empty')" = "$app" ] || return 1
+  old="$(pr_json_get "$installed" '@.package_version' '.package_version // empty')"
+  new="$(pr_json_get "$manifest" '@.package_version' '.package_version // empty')"
+  [ "$#" -lt 2 ] || [ "$2" = "$old" ] || return 1
+  pr_package_version_matches_app "$app" "$old" &&
+    pr_package_version_matches_app "$app" "$new" &&
+    printf '%s\n' "${old##*-}" "${new##*-}" | awk '
+      !/^[1-9][0-9]*$/ || length > 6 { invalid=1 }
+      NR == 1 { old=$0 }
+      NR == 2 { new=$0 }
+      END { exit (invalid || NR != 2 || new+0 <= old+0) }' || return 1
+  have="$(pr_sha256 "$installed")" || return 1
+  # Older signed offers contain a single object. New offers enumerate only
+  # specifically qualified installed signed package identities.
+  from="$(pr_json_get "$manifest" '@.managed_revision.source_package_version' '.managed_revision.source_package_version // empty')"
+  hash="$(pr_json_get "$manifest" '@.managed_revision.source_manifest_sha256' '.managed_revision.source_manifest_sha256 // empty')"
+  [ "$from" != "$old" ] || [ "$hash" != "$have" ] || return 0
+  while [ "$index" -lt 16 ]; do
+    from="$(pr_json_get "$manifest" "@.managed_revisions[$index].source_package_version" ".managed_revisions[$index].source_package_version // empty")"
+    [ -n "$from" ] || break
+    hash="$(pr_json_get "$manifest" "@.managed_revisions[$index].source_manifest_sha256" ".managed_revisions[$index].source_manifest_sha256 // empty")"
+    [ "$from" != "$old" ] || [ "$hash" != "$have" ] || return 0
+    index=$((index + 1))
+  done
+  return 1
+}
+
 pr_manifest_validate() {
   local manifest="$1" expected_key_id="$2" source_version="$3" source_protocol="$4"
-  local expected_fingerprint="${5:-}" key_fingerprint
+  local expected_fingerprint="${5:-}" transition_mode="${6:-}" key_fingerprint
   local schema protocol channel app package_version tag commit dirty key_id minimum
   local openwrt_min openwrt_max openwrt_version target
   local installed_manifest installed_hash offered_hash
@@ -270,7 +305,8 @@ pr_manifest_validate() {
       pr_fail "same-version offer has no installed manifest identity" || return 1
     installed_hash="$(pr_sha256 "$installed_manifest")"
     offered_hash="$(pr_sha256 "$manifest")"
-    if ! pr_offer_identity_decision "$source_version" "$app" "$installed_hash" "$offered_hash" >/dev/null; then
+    if ! pr_offer_identity_decision "$source_version" "$app" "$installed_hash" "$offered_hash" >/dev/null &&
+      ! { [ "$transition_mode:$source_protocol" = managed:2 ] && pr_managed_revision_allowed "$manifest"; }; then
       # Clean bootstrap persists the installed-package-set manifest. The
       # authenticated release manifest binds those exact bytes as an asset.
       [ "$(pr_json_get "$installed_manifest" '@.kind' '.kind // empty')" = installed-package-set ] &&
@@ -283,7 +319,7 @@ pr_manifest_validate() {
   else
     pr_version_newer "$app" "$source_version" ||
       pr_fail "release target is not newer than the installed version" || return 1
-    pr_transition_supported "$manifest" "$source_version" "$source_protocol" ||
+    pr_transition_supported "$manifest" "$source_version" "$source_protocol" "$transition_mode" ||
       pr_fail "unsupported source transition: $source_version protocol $source_protocol" || return 1
   fi
 

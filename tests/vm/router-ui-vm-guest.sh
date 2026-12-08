@@ -212,16 +212,27 @@ old_target_succeeded() {
 }
 
 run_old_worker() {
-  origin="$1" source="$2" target_app="$3"
+  origin="$1" source="$2" target_app="$3" manifest_sha="$4"
+  old_version_is "$source" || die "unexpected legacy worker source"
   before="$(protected_hash)"
-  VPN_UI_RELEASE_BASE="$origin/releases/latest/download" /usr/sbin/vpn-ui-update check-start >/tmp/old-check-start.json
-  wait_for "old-worker check" old_status_is success
-  VPN_UI_RELEASE_BASE="$origin/releases/latest/download" /usr/sbin/vpn-ui-update apply-start >/tmp/old-apply-start.json
-  wait_for "old-worker successful target installation" old_target_succeeded "$target_app"
+  auto_config="$(mktemp /tmp/legacy-auto-config.XXXXXX)"
+  printf "AUTO_UPDATE='1'\nAUTO_SCHEDULE='Sunday 04:17'\n" > "$auto_config"
+  if ! VPN_UI_RELEASE_BASE="$origin/releases/latest/download" VPN_UI_UPDATE_CONFIG="$auto_config" \
+      /usr/sbin/vpn-ui-update auto; then
+    cat /tmp/vpn-ui-update/message >&2 2>/dev/null || true
+    rm -f "$auto_config"
+    die "scheduled legacy updater refused $source to $target_app"
+  fi
+  rm -f "$auto_config"
+  old_target_succeeded "$target_app" || die "scheduled legacy updater did not commit $target_app"
   [ "$(sed -n '1p' /usr/share/vpn-ui/version)" = "$target_app" ] ||
     die "old worker did not install $target_app"
   transaction="$(sed -n '1p' /root/premier-router-updates/active-transaction)"
   journal="/root/premier-router-updates/$transaction/state.json"
+  [ "$(jget "$journal" '@.target_manifest_hash')" = "$manifest_sha" ] ||
+    die "legacy scheduler installed unexpected manifest bytes"
+  [ "$(sha256sum /etc/premier-router/installed-manifest.json | awk '{print $1}')" = "$manifest_sha" ] ||
+    die "installed legacy target manifest differs from the signed candidate"
   [ "$(jget "$journal" '@.state')" = committed_pending_reboot_validation ] || die "old worker hid pending reboot validation"
   [ "$(jget "$journal" '@.rollback_status')" = not_started ] || die "unexpected rollback after old-worker success"
   [ "$(jget "/root/premier-router-updates/$transaction/legacy-worker-handoff.json" '@.alive_after_candidate_validation')" = true ] ||

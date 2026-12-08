@@ -30,6 +30,22 @@ test "$(cat "$work/links")" = "$link"
 printf '%s\n' "$link" | base64 | tr -d '=\n' > "$work/downloader-response"
 (fetch_subscription_links 'https://provider.example/bundle' "$work/links")
 test "$(cat "$work/links")" = "$link"
+# Model BusyBox builds where tr has no POSIX character-class support.
+tr() {
+  if [ "$1:$2" = '-d:[:space:]' ]; then
+    command tr -d '[]:space'
+  else
+    command tr "$@"
+  fi
+}
+{
+  printf ' \t\r\n'
+  printf '%s\n' "$link" | base64
+  printf '\v\f'
+} > "$work/downloader-response"
+(fetch_subscription_links 'https://provider.example/bundle' "$work/links")
+test "$(cat "$work/links")" = "$link"
+unset -f tr
 awk 'BEGIN { for (i=0;i<20000;i++) printf "%060d\n", i }' > "$work/downloader-response"
 (fetch_subscription_links 'https://provider.example/bundle' "$work/links") |
   jq -e '.ok == false' >/dev/null

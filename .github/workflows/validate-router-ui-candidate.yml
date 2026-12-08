@@ -52,7 +52,7 @@ jobs:
           printf '%s' "$SOURCE_SHA" | grep -Eq '^[0-9a-f]{40}$'
           test "$SOURCE_SHA" = "$WORKFLOW_SHA"
           case "$APP_VERSION:$PACKAGE_VERSION:$RELEASE_CHANNEL" in
-            0.7.11-rc.24:0.7.11~rc24-1:candidate|0.7.11:0.7.11-1:stable|0.7.12:0.7.12-1:stable) ;;
+            0.7.11-rc.24:0.7.11~rc24-1:candidate|0.7.11:0.7.11-1:stable|0.7.12:0.7.12-1:stable|0.7.13:0.7.13-4:stable|0.7.13:0.7.13-5:stable|0.7.13:0.7.13-6:stable|0.7.13:0.7.13-7:stable|0.7.13:0.7.13-8:stable|0.7.13:0.7.13-9:stable) ;;
             *) echo 'Unsupported expected package-candidate identity' >&2; exit 1 ;;
           esac
 

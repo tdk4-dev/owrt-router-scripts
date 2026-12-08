@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise release transition authorization without building historical packages."""
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -29,7 +30,7 @@ class TransitionAuthorization(unittest.TestCase):
         )
         cls.validator = block(
             ROOT / "scripts/validate-staged-release.sh",
-            r'^if \[ "\$APP_VERSION" = 0\.7\.12 \]; then\n  jq -e .*?^fi$',
+            r'^if \[ "\$APP_VERSION" = 0\.7\.13 \]; then\n  jq -e .*?^fi$',
         )
 
     def setUp(self):
@@ -125,6 +126,101 @@ class TransitionAuthorization(unittest.TestCase):
         document["transitions"][0]["source_protocol"] = 1
         self.manifest.write_text(json.dumps(document))
         self.validate(env, expected=1)
+
+    def test_managed_migration_does_not_authorize_automatic_offers(self):
+        env = dict(self.identity("stable"), APP_VERSION="0.7.13", PKG_VERSION="0.7.13-4",
+                   IMAGES_JSON="[]")
+        document = json.loads(self.run_shell(self.producer + "\n" + """
+            jq -n --arg package_version "$PKG_VERSION" --argjson supported_openwrt "$SUPPORTED_OPENWRT" \
+                --argjson supported_targets "$SUPPORTED_TARGETS" \
+                --argjson transitions "$TRANSITIONS_JSON" \
+                --argjson managed_transitions "$MANAGED_TRANSITIONS_JSON" \
+                --argjson managed_revision "$MANAGED_REVISION_JSON" \
+                '{channel:"stable",images:[], $package_version,$supported_openwrt,$supported_targets,$transitions,$managed_transitions,$managed_revision}'
+            """, env))
+        self.manifest.write_text(json.dumps(document))
+        self.validate(env)
+        transition = """
+            . "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/update-lib.sh"
+            pr_transition_supported "$MANIFEST" "$SOURCE" "$PROTOCOL" "$MODE"
+            """
+        for source, protocol in (("0.7.9", "1"), ("0.7.10", "1"), ("0.7.11", "2"), ("0.7.12", "2")):
+            case = dict(env, SOURCE=source, PROTOCOL=protocol)
+            self.run_shell(transition, dict(case, MODE=""), expected=1)
+            self.run_shell(transition, dict(case, MODE="managed"))
+        document["transitions"] = document["managed_transitions"]
+        self.manifest.write_text(json.dumps(document))
+        self.validate(env, expected=1)
+
+        document["transitions"] = []
+        document["package_version"] = "0.7.13-5"
+        self.manifest.write_text(json.dumps(document))
+        self.validate(dict(env, PKG_VERSION="0.7.13-5"), expected=1)
+        document["managed_revision"] = None
+        self.manifest.write_text(json.dumps(document))
+        self.validate(dict(env, PKG_VERSION="0.7.13-5"))
+
+    def test_managed_revision_requires_exact_installed_manifest_and_newer_package(self):
+        installed = self.manifest.with_name("installed.json")
+        installed.write_text(json.dumps({"app_version": "0.7.13", "package_version": "0.7.13-3"}))
+        revision = {"source_package_version": "0.7.13-3",
+                    "source_manifest_sha256": sha256(installed.read_bytes()).hexdigest()}
+        manifest = {"app_version": "0.7.13", "package_version": "0.7.13-4", "managed_revision": revision}
+        self.manifest.write_text(json.dumps(manifest))
+        env = dict(self.identity("stable"), PR_INSTALLED_MANIFEST_FILE=str(installed))
+        call = """
+            . "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/update-lib.sh"
+            pr_managed_revision_allowed "$MANIFEST"
+            """
+        self.run_shell(call, env)
+        for changes in ({"package_version": "0.7.13-1"},
+                        {"app_version": "0.7.14"},
+                        {"managed_revision": dict(revision, source_package_version="0.7.13-1")},
+                        {"managed_revision": dict(revision, source_manifest_sha256="0" * 64)},
+                        {"managed_revision": {}}):
+            self.manifest.write_text(json.dumps(dict(manifest, **changes)))
+            self.run_shell(call, env, expected=1)
+        self.manifest.write_text(json.dumps(manifest))
+        installed.write_text(installed.read_text() + "\n")
+        self.run_shell(call, env, expected=1)
+
+    def test_stable_repair_limits_legacy_and_same_version_transitions(self):
+        env = dict(self.identity("stable"), APP_VERSION="0.7.13", PKG_VERSION="0.7.13-8",
+                   IMAGES_JSON="[]")
+        document = json.loads(self.run_shell(self.producer + "\n" + """
+            jq -n --arg package_version "$PKG_VERSION" --argjson supported_openwrt "$SUPPORTED_OPENWRT" \
+                --argjson supported_targets "$SUPPORTED_TARGETS" --argjson transitions "$TRANSITIONS_JSON" \
+                --argjson managed_transitions "$MANAGED_TRANSITIONS_JSON" \
+                --argjson managed_revisions "$MANAGED_REVISIONS_JSON" \
+                '{channel:"stable",images:[], $package_version,$supported_openwrt,$supported_targets,$transitions,$managed_transitions,$managed_revisions}'
+            """, env))
+        self.manifest.write_text(json.dumps(document))
+        self.validate(env)
+        library = '. "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/update-lib.sh"\n'
+        self.run_shell(library + 'pr_transition_supported "$MANIFEST" 0.7.9.1 1 managed', env)
+        for source, protocol, mode in (("0.7.9.1", 1, "auto"), ("0.7.9.1", 2, "managed"),
+                                       ("0.7.9.2", 1, "managed")):
+            self.run_shell(library + 'pr_transition_supported "$MANIFEST" "$source" "$protocol" "$mode"',
+                           dict(env, source=source, protocol=str(protocol), mode=mode), expected=1)
+
+        capabilities = []
+        installed = self.manifest.with_name("installed.json")
+        for package in ("0.7.13-4", "0.7.13-7"):
+            installed.write_text(json.dumps({"app_version": "0.7.13", "package_version": package}))
+            capabilities.append({"source_package_version": package,
+                                 "source_manifest_sha256": sha256(installed.read_bytes()).hexdigest()})
+        document["app_version"] = "0.7.13"
+        document["managed_revisions"] = capabilities
+        self.manifest.write_text(json.dumps(document))
+        auth_env = dict(env, PR_INSTALLED_MANIFEST_FILE=str(installed))
+        for package in ("0.7.13-4", "0.7.13-7"):
+            installed.write_text(json.dumps({"app_version": "0.7.13", "package_version": package}))
+            self.run_shell(library + 'pr_managed_revision_allowed "$MANIFEST" "$PACKAGE"',
+                           dict(auth_env, PACKAGE=package))
+            self.run_shell(library + 'pr_managed_revision_allowed "$MANIFEST" 0.7.13-5',
+                           auth_env, expected=1)
+            installed.write_text(installed.read_text() + "\n")
+            self.run_shell(library + 'pr_managed_revision_allowed "$MANIFEST"', auth_env, expected=1)
 
     def test_rc22_hardware_source_requires_protocol2(self):
         runtime = '. "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/update-lib.sh"\n'

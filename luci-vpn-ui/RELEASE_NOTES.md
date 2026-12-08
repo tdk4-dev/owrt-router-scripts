@@ -1,3 +1,23 @@
+# Premier Router 0.7.13
+
+Package revision `0.7.13-9` keeps the installed Xray in place on stock RD23
+when the managed update requires the identical signed executable. The legacy
+RD23 migration reads the two conntrack libraries from the signed OpenWrt base
+index and counts installed prerequisites once in the flash budget.
+
+Package revision `0.7.13-8` avoids transient UBIFS exhaustion with synchronous
+package writes on the existing stock RD23 overlay. The managed migration accepts
+only the recorded signed `0.7.13-4` and `0.7.13-7` revision identities and the
+verified manual `0.7.9.1` RD23 source. The manual source retains a compressed,
+locally verified copy of its exact original Xray executable for autonomous
+recovery. Automatic offers remain disabled.
+
+This maintenance release retains the VLESS transport and XHTTP support from 0.7.12. It defines a signed, operator-initiated package migration for enrolled installations on 0.7.9, 0.7.10, 0.7.11 and 0.7.12. The administrator verifies the staged asset set and migrates a single router at a time. Public automatic offers remain disabled in the release manifest.
+
+The transaction validates the architecture, both signed manifests, the required Xray package, installed dependencies and free space. It saves the router’s actual Xray executable, package files and package metadata before replacement. The retained recovery entry point runs independently of the installed updater. The managed migration requires an off-router backup and wired or independent management access.
+
+See [Managed migration](../docs/router-ui-0.7.13-managed-migration.md) for staging, acceptance and recovery steps.
+
 # Router UI 0.7.12
 
 Application version `0.7.12`, opkg package version `0.7.12-1`. This is a

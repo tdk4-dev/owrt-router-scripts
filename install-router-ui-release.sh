@@ -4,6 +4,13 @@ umask 077
 
 REPO="${ROUTER_UI_REPO:-tdk4-dev/owrt-router-scripts}"
 REQUESTED_VERSION="${ROUTER_UI_VERSION:-}"
+INVOCATION=standalone
+if [ "${1:-}" = --managed-migration ]; then
+  INVOCATION=managed
+  shift
+fi
+[ "$#" -eq 0 ] || exit 64
+[ "$INVOCATION" != managed ] || [ -n "${ROUTER_UI_ASSET_DIR:-}" ] || exit 64
 DISCOVERY_BASE="${ROUTER_UI_DISCOVERY_BASE:-https://github.com/$REPO/releases/latest/download}"
 RELEASE_CHANNEL="${ROUTER_UI_RELEASE_CHANNEL:-stable}"
 case "$RELEASE_CHANNEL" in stable|candidate) ;; *)
@@ -142,6 +149,44 @@ if [ -n "${ROUTER_UI_ASSET_DIR:-}" ]; then
     head -c "$((size + 1))" "$ROUTER_UI_ASSET_DIR/$name" > "$ASSET_DIR/$name"
     verify_file "$ASSET_DIR/$name" "$size" "$sha" || die "asset verification failed: $name"
   done
+  if [ "$INVOCATION" = managed ]; then
+    [ "$(jget "$MANIFEST" '@.app_version')" = 0.7.13 ] || die "unsupported managed migration"
+    for file in xray-dependency.json xray-dependency.json.sig; do
+      limit=65536
+      [ "$file" != xray-dependency.json.sig ] || limit=4096
+      [ -f "$ROUTER_UI_ASSET_DIR/$file" ] && [ ! -L "$ROUTER_UI_ASSET_DIR/$file" ] ||
+        die "missing managed migration asset $file"
+      head -c "$((limit + 1))" "$ROUTER_UI_ASSET_DIR/$file" > "$ASSET_DIR/$file"
+      [ "$(wc -c < "$ASSET_DIR/$file")" -le "$limit" ] || die "oversized managed migration asset $file"
+    done
+    usign -q -V -p "$PUBLIC_KEY" -m "$ASSET_DIR/xray-dependency.json" -x "$ASSET_DIR/xray-dependency.json.sig" ||
+      die "managed Xray dependency signature verification failed"
+    [ "$(jget "$ASSET_DIR/xray-dependency.json" '@.candidate_manifest_sha256')" = "$(sha256sum "$MANIFEST" | awk '{print $1}')" ] ||
+      die "managed Xray dependency names a different release"
+    case "$(uname -m)" in
+      x86_64) arch=x86_64 ;;
+      aarch64) arch=aarch64_cortex-a53 ;;
+      *) die "unsupported managed migration architecture" ;;
+    esac
+    file="xray-core_26.11.9-r1_$arch.ipk"
+    size="$(jget "$ASSET_DIR/xray-dependency.json" "@.packages['$arch'].upgrade.size")"
+    sha="$(jget "$ASSET_DIR/xray-dependency.json" "@.packages['$arch'].upgrade.sha256")"
+    case "$size" in ''|0*|*[!0-9]*) die "invalid signed size for $file" ;; esac
+    [ "${#size}" -le 8 ] && [ "$size" -le 16777216 ] || die "asset too large: $file"
+    [ -f "$ROUTER_UI_ASSET_DIR/$file" ] && [ ! -L "$ROUTER_UI_ASSET_DIR/$file" ] ||
+      die "missing managed migration asset $file"
+    # A private /tmp asset directory can share this large verified IPK with
+    # our private work directory. Other filesystems use the bounded copy.
+    if [ "$arch" = aarch64_cortex-a53 ] &&
+      [ "$(df -Pk "$ROUTER_UI_ASSET_DIR" | awk 'NR == 2 { print $1 }')" = tmpfs ] &&
+      [ "$(LC_ALL=C ls -ldn "$ROUTER_UI_ASSET_DIR" | awk '{ print $1 ":" $3 }')" = drwx------:0 ] &&
+      ln "$ROUTER_UI_ASSET_DIR/$file" "$ASSET_DIR/$file" 2>/dev/null; then
+      :
+    else
+      head -c "$((size + 1))" "$ROUTER_UI_ASSET_DIR/$file" > "$ASSET_DIR/$file"
+    fi
+    verify_file "$ASSET_DIR/$file" "$size" "$sha" || die "asset verification failed: $file"
+  fi
   SUPERVISOR="$ASSET_DIR/$(jget "$MANIFEST" '@.transaction_supervisor.filename')"
   UPDATE_LIB="$ASSET_DIR/$(jget "$MANIFEST" '@.update_library.filename')"
 else
@@ -239,7 +284,7 @@ VPN_UI_UPDATE_SELF="$SUPERVISOR" \
 VPN_UI_RELEASE_PUBLIC_KEY="$PUBLIC_KEY" \
 VPN_UI_RELEASE_KEY_ID_FILE="$WORK_DIR/release-key-id" \
 VPN_UI_EXISTING_CONFIG_RECOVERY="${ROUTER_UI_EXISTING_CONFIG_RECOVERY:-}" \
-  "$SUPERVISOR" apply-local "$ASSET_DIR" "$MANIFEST" "$SIGNATURE" standalone no
+  "$SUPERVISOR" apply-local "$ASSET_DIR" "$MANIFEST" "$SIGNATURE" "$INVOCATION" no
 
 printf 'Router UI %s installed through updater protocol v2.\n' \
   "$(jget "$MANIFEST" '@.app_version')"

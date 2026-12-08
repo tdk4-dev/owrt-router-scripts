@@ -52,7 +52,7 @@ pr_select_active_public_key || exit 1
   exit 1
 }
 case "$APP_VERSION:$PKG_VERSION" in
-  0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1) ;;
+  0.7.13:0.7.13-4|0.7.13:0.7.13-5|0.7.13:0.7.13-6|0.7.13:0.7.13-7|0.7.13:0.7.13-8|0.7.13:0.7.13-9|0.7.12:0.7.12-1|0.7.12-rc.1:0.7.12~rc1-1|0.7.12-rc.2:0.7.12~rc2-1) ;;
   *)
     printf '%s' "$APP_VERSION:$PKG_VERSION" |
       grep -Eq '^0\.7\.11(-rc\.[0-9]+)?:0\.7\.11(~rc[0-9]+)?-[0-9]+$' || {
@@ -174,7 +174,7 @@ fi
 case "$root_prefix" in ""|/*) ;; *) exit 1 ;; esac
 
 EOF
-  if [ "${APP_VERSION%%-rc.*}" = 0.7.12 ]; then
+  if [ "${APP_VERSION%%-rc.*}" = 0.7.12 ] || [ "$APP_VERSION" = 0.7.13 ]; then
     xray_version="$(jq -er .version "$ROOT_DIR/release/xray-core-lock.json")"
     xray_amd64="$(jq -er .architectures.x86_64.binary_sha256 "$ROOT_DIR/release/xray-core-lock.json")"
     xray_arm64="$(jq -er '.architectures["aarch64_cortex-a53"].binary_sha256' "$ROOT_DIR/release/xray-core-lock.json")"
@@ -208,7 +208,7 @@ if [ -z "$root_prefix" ]; then
 fi
 EOF
   fi
-  if [ "$APP_VERSION" = 0.7.12 ]; then
+  if [ "$APP_VERSION" = 0.7.12 ] || [ "$APP_VERSION" = 0.7.13 ]; then
     cat "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/maintenance-guard.sh" >> "$control_dir/preinst"
     cat >> "$control_dir/preinst" <<'EOF'
 if [ -z "$root_prefix" ] && nft list table inet xray_transparent >/dev/null 2>&1; then
@@ -379,7 +379,7 @@ UPDATE_DEFAULT_SHA256='$update_default_sha256'
 TRANSPARENT_DEFAULT_SHA256='$(sha256sum "$ROOT_DIR/luci-vpn-ui/files/etc/init.d/xray-transparent" | awk '{print $1}')'
 EOF
   cat "$ROOT_DIR/scripts/transparent-init-migration.sh" >> "$control_dir/postinst"
-  if [ "$APP_VERSION" = 0.7.12 ]; then
+  if [ "$APP_VERSION" = 0.7.12 ] || [ "$APP_VERSION" = 0.7.13 ]; then
     cat >> "$control_dir/postinst" <<'EOF'
 restore_source_cron_preimage() (
   local rollback="$1" cron_dir=/etc/crontabs archive expected work
@@ -753,8 +753,14 @@ copy_file "$ROOT_DIR/luci-vpn-ui/files/usr/sbin/vpn-ui-update" "$CORE_ROOT/usr/s
 mkdir -p "$CORE_ROOT/usr/sbin"
 render_trust_script "$ROOT_DIR/install-router-ui-release.sh" \
   "$CORE_ROOT/usr/sbin/install-router-ui-release"
-copy_file "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/update-lib.sh" \
-  "$CORE_ROOT/usr/libexec/premier-router/update-lib.sh" 755
+update_lib="$CORE_ROOT/usr/libexec/premier-router/update-lib.sh"
+mkdir -p "$(dirname "$update_lib")"
+cat "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/update-lib.sh" \
+  "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/maintenance-guard.sh" > "$update_lib"
+if [ "$APP_VERSION" = 0.7.13 ]; then
+  cat "$ROOT_DIR/scripts/managed-migration.sh" >> "$update_lib"
+fi
+chmod 755 "$update_lib"
 copy_file "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/candidate-validator" \
   "$CORE_ROOT/usr/libexec/premier-router/candidate-validator" 755
 copy_file "$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/xray-overlay.uc" \
