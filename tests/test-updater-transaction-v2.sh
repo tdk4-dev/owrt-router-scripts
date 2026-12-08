@@ -95,6 +95,14 @@ OUT_ROOT="$TMP_ROOT/stage-root" IPK_DIR="$TMP_ROOT/ipk" FEED_DIR="$TMP_ROOT/feed
   SOURCE_COMMIT="$SOURCE_COMMIT" SOURCE_DIRTY=false SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
   USIGN_BIN="$USIGN_BIN" "$ROOT_DIR/scripts/stage-router-release.sh" >/dev/null
 printf '%s\n' "$KEY_ID" > "$TMP_ROOT/release-key-id"
+if [ "$APP_VERSION" = 0.7.13 ]; then
+  xray_package="$(jq -er '.packages.x86_64.upgrade.filename' "$TMP_ROOT/release/xray-dependency.json")"
+  tar -xzOf "$TMP_ROOT/release/$xray_package" ./data.tar.gz |
+    tar -xzOf - ./usr/bin/xray > "$TMP_ROOT/signed-xray"
+  xray_version="$(jq -er '.version' "$ROOT_DIR/release/xray-core-lock.json")"
+  xray_hash="$(jq -er '.architectures.x86_64.binary_sha256' "$ROOT_DIR/release/xray-core-lock.json")"
+  [ "$(sha256sum "$TMP_ROOT/signed-xray" | awk '{print $1}')" = "$xray_hash" ]
+fi
 
 # Build the exact RC5 bootstrap lineage with the ephemeral host-test key. This
 # lets the current updater consume transaction metadata emitted by the actual
@@ -124,6 +132,32 @@ export RC5_SOURCE_COMMIT RC5_SOURCE_DATE_EPOCH RC5_SOURCE_ROOT RC5_IPK_DIR RC5_I
 export RC5_TEST_MANIFEST_SHA RC5_TEST_SIGNATURE_SHA RC5_TEST_KEY_FINGERPRINT
 export RC5_TEST_UPDATER_SHA RC5_TEST_UPDATE_LIB_SHA RC5_TEST_VALIDATOR_SHA
 
+# Reproduce the RC5 journal through its historical supported target.
+# The current updater consumes the retained transaction during recovery.
+RC5_TARGET_RELEASE="$TMP_ROOT/release"
+if [ "$APP_VERSION" = 0.7.13 ]; then
+  rc5_target_commit=2ee70e7ef73b042fb8291c71aa30bad3d5a9f34f
+  rc5_target_epoch=1795775753
+  rc5_target_source="$TMP_ROOT/rc5-target-source"
+  rc5_target_ipk="$TMP_ROOT/rc5-target-ipk"
+  rc5_target_feed="$TMP_ROOT/rc5-target-feed"
+  rc5_target_installed="$TMP_ROOT/rc5-target-installed"
+  RC5_TARGET_RELEASE="$TMP_ROOT/rc5-target-release"
+  mkdir "$rc5_target_source"
+  git -C "$ROOT_DIR" archive "$rc5_target_commit" | tar -xf - -C "$rc5_target_source"
+  (
+    export SOURCE_COMMIT="$rc5_target_commit" SOURCE_DATE_EPOCH="$rc5_target_epoch" SOURCE_DIRTY=false
+    BUILD_DIR="$TMP_ROOT/rc5-target-build" OUT_DIR="$rc5_target_ipk" FEED_DIR="$rc5_target_feed" \
+      "$rc5_target_source/scripts/build-openwrt-ipks.sh"
+    IPK_DIR="$rc5_target_ipk" FEED_DIR="$rc5_target_feed" "$rc5_target_source/scripts/sign-opkg-feed.sh"
+    IPK_DIR="$rc5_target_ipk" OUT_DIR="$rc5_target_installed" \
+      "$rc5_target_source/scripts/stage-installed-package-set.sh"
+    IPK_DIR="$rc5_target_ipk" FEED_DIR="$rc5_target_feed" INSTALLED_SET_DIR="$rc5_target_installed" \
+      OUT_ROOT="$TMP_ROOT/rc5-target-stage" RELEASE_DIR="$RC5_TARGET_RELEASE" \
+      "$rc5_target_source/scripts/stage-router-release.sh"
+  ) >/dev/null
+fi
+
 FAKE_OPKG="$TMP_ROOT/opkg"
 FAKE_SYSUPGRADE="$TMP_ROOT/sysupgrade"
 cat > "$FAKE_OPKG" <<'EOF'
@@ -147,7 +181,16 @@ case "${1:-}" in
     printf 'Package: %s\nVersion: %s\nStatus: install user installed\n' "$2" "$(cat "$db/$2")"
     ;;
   install)
-    ipk="${3:-}"
+    shift
+    ipk=""
+    for argument; do
+      case "$argument" in
+        --nodeps|--force-downgrade|--force-reinstall|--force-space) ;;
+        *.ipk) [ -z "$ipk" ] || exit 2; ipk="$argument" ;;
+        *) exit 2 ;;
+      esac
+    done
+    [ -n "$ipk" ] || exit 2
     control="$(tar -xzOf "$ipk" ./control.tar.gz | tar -xzOf - ./control)"
     pkg="$(printf '%s\n' "$control" | sed -n 's/^Package: //p')"
     version="$(printf '%s\n' "$control" | sed -n 's/^Version: //p')"
@@ -318,30 +361,15 @@ tar -czf "$2" -C "$FAKE_ROOT" etc/config etc/vpn-ui-update.conf
 EOF
 chmod 755 "$FAKE_OPKG" "$FAKE_SYSUPGRADE"
 
-# macOS has an unrelated /etc/rc.common that exits zero for an OpenWrt init
-# invocation; Linux test hosts lack that interpreter and report it stopped.
-# Match the host fixture with explicit kernel reads. Stopped/partial states are
-# tested independently in test-updater-source-contracts.sh and on the VM.
+# This historical transaction fixture starts with no active interception.
+# Mock the kernel reads on both hosts. Active forwarding and guard recovery
+# are exercised in the dedicated source tests and OpenWrt qualification.
 mkdir -p "$TMP_ROOT/kernel-bin"
-FIXTURE_KERNEL_PRESENT=0
-if [ "$(uname -s)" = Darwin ] && [ -f /etc/rc.common ]; then
-  FIXTURE_KERNEL_PRESENT=1
-fi
-export FIXTURE_KERNEL_PRESENT
 cat > "$TMP_ROOT/kernel-bin/nft" <<'EOF'
 #!/bin/sh
-[ "$FIXTURE_KERNEL_PRESENT" = 1 ] || exit 1
-[ "$*" = 'list table inet xray_transparent' ]
+exit 1
 EOF
-cat > "$TMP_ROOT/kernel-bin/ip" <<'EOF'
-#!/bin/sh
-[ "$FIXTURE_KERNEL_PRESENT" = 1 ] || exit 1
-case "$*" in
-  '-4 rule show') printf '100: from all fwmark 0x1 lookup 100\n' ;;
-  '-4 route show table 100') printf 'local default dev lo scope host\n' ;;
-  *) exit 1 ;;
-esac
-EOF
+cp "$TMP_ROOT/kernel-bin/nft" "$TMP_ROOT/kernel-bin/ip"
 chmod 755 "$TMP_ROOT/kernel-bin/nft" "$TMP_ROOT/kernel-bin/ip"
 PATH="$TMP_ROOT/kernel-bin:$PATH"
 export PATH
@@ -396,6 +424,21 @@ EOF
   printf '17 4 * * 0 source cron\n' > "$FAKE_ROOT/etc/crontabs/root"
   printf 'config interface loopback\n' > "$FAKE_ROOT/etc/config/network"
   printf 'source opkg database\n' > "$FAKE_ROOT/usr/lib/opkg/status"
+  if [ "$APP_VERSION" = 0.7.13 ]; then
+    # Stage the exact target dependency bytes for isolated host transactions.
+    # The host still uses the fixture Xray command for runtime validation.
+    mkdir -p "$FAKE_ROOT/usr/bin" "$FAKE_ROOT/var/lib/fake-opkg"
+    cp "$TMP_ROOT/signed-xray" "$FAKE_ROOT/usr/bin/xray"
+    chmod 755 "$FAKE_ROOT/usr/bin/xray"
+    printf '%s\n' "$xray_version" > "$FAKE_ROOT/var/lib/fake-opkg/xray-core"
+    printf '\nPackage: xray-core\nVersion: %s\nStatus: install user installed\n' "$xray_version" \
+      >> "$FAKE_ROOT/usr/lib/opkg/status"
+    for package in ca-bundle curl jsonfilter usign nftables-json kmod-nft-tproxy ip-full conntrack \
+      coreutils-base64 coreutils-nohup flock ucode ucode-mod-fs socat tailscale \
+      luci-base rpcd rpcd-mod-file cgi-io uhttpd; do
+      printf '1\n' > "$FAKE_ROOT/var/lib/fake-opkg/$package"
+    done
+  fi
   printf 'boot-test-id\n' > "$FAKE_ROOT/proc/sys/kernel/random/boot_id"
   printf "DISTRIB_RELEASE='24.10.5'\nDISTRIB_TARGET='x86/64'\n" > "$FAKE_ROOT/etc/openwrt_release"
   : > "$FAKE_ROOT/etc/premier-router/test-mode"
@@ -410,6 +453,7 @@ run_update() {
   invocation="$1"
   shift
   env PREMIER_ROUTER_HOST_TEST=1 FAKE_ROOT="$FAKE_ROOT" \
+    VPN_UI_TEST_PROCESS_START_ID=transaction-fixture-start \
     PR_USIGN_BIN="$USIGN_BIN" \
     PR_OPENWRT_RELEASE_FILE="$FAKE_ROOT/etc/openwrt_release" \
     VPN_UI_ROOT_PREFIX="$FAKE_ROOT" \
@@ -426,6 +470,7 @@ run_update() {
 
 run_supervisor() {
   env PREMIER_ROUTER_HOST_TEST=1 FAKE_ROOT="$FAKE_ROOT" \
+    VPN_UI_TEST_PROCESS_START_ID=transaction-fixture-start \
     PR_USIGN_BIN="$USIGN_BIN" \
     PR_OPENWRT_RELEASE_FILE="$FAKE_ROOT/etc/openwrt_release" \
     VPN_UI_ROOT_PREFIX="$FAKE_ROOT" \
@@ -450,6 +495,7 @@ run_supervisor_env() {
   command="$1"
   shift
   env PREMIER_ROUTER_HOST_TEST=1 FAKE_ROOT="$FAKE_ROOT" \
+    VPN_UI_TEST_PROCESS_START_ID=transaction-fixture-start \
     PR_USIGN_BIN="$USIGN_BIN" \
     PR_OPENWRT_RELEASE_FILE="$FAKE_ROOT/etc/openwrt_release" \
     VPN_UI_ROOT_PREFIX="$FAKE_ROOT" \
@@ -477,6 +523,8 @@ seed_rc5_source() {
     FAKE_ROOT="$FAKE_ROOT" "$FAKE_OPKG" install --force-reinstall \
       "$RC5_IPK_DIR/${package}_0.7.11~rc5-1_all.ipk"
   done
+  # Keep the source service stopped without invoking the host's rc.common.
+  chmod 644 "$FAKE_ROOT/etc/init.d/xray-transparent"
   # The retained RC5 base models ImageBuilder's prepare_rootfs result, which
   # removes successful postinst scripts. Runtime fake-opkg installs retain them
   # exactly like OpenWrt opkg so rollback -> second-update is exercised honestly.
@@ -501,6 +549,7 @@ seed_rc5_source() {
 
 run_update_from_rc5() {
   env PREMIER_ROUTER_HOST_TEST=1 FAKE_ROOT="$FAKE_ROOT" \
+    VPN_UI_TEST_PROCESS_START_ID=transaction-fixture-start \
     PR_USIGN_BIN="$USIGN_BIN" \
     PR_OPENWRT_RELEASE_FILE="$FAKE_ROOT/etc/openwrt_release" \
     VPN_UI_ROOT_PREFIX="$FAKE_ROOT" \
@@ -511,8 +560,8 @@ run_update_from_rc5() {
     VPN_UI_OPKG_BIN="$FAKE_OPKG" VPN_UI_SYSUPGRADE_BIN="$FAKE_SYSUPGRADE" \
     VPN_UI_UPDATE_RESTART_CRON=0 \
     sh "$RC5_SOURCE_ROOT/luci-vpn-ui/files/usr/sbin/vpn-ui-update" apply-local \
-      "$TMP_ROOT/release" "$TMP_ROOT/release/router-release-manifest.json" \
-      "$TMP_ROOT/release/router-release-manifest.json.sig" manual no
+      "$RC5_TARGET_RELEASE" "$RC5_TARGET_RELEASE/router-release-manifest.json" \
+      "$RC5_TARGET_RELEASE/router-release-manifest.json.sig" manual no
 }
 
 probe_exact_space_requirements() {
@@ -767,8 +816,8 @@ EOF
   expected="$TMP_ROOT/core-package-existing.expected"
   printf '%s\n' \
     '5 1 * * * /usr/bin/operator-job --preserve-exactly' \
-    '*/1 * * * * /usr/sbin/vpn-ui auto-tick >/tmp/vpn-ui-auto.log 2>&1' \
-    '17 4 * * 0 /usr/sbin/vpn-ui-update auto >/tmp/vpn-ui-auto-update.log 2>&1' \
+    '*/1 * * * * /usr/sbin/vpn-ui auto-tick >/dev/null 2>&1 || logger -t premier-router "Scheduled VPN operation failed"' \
+    '17 4 * * 0 /usr/sbin/vpn-ui-update auto >/dev/null 2>&1 || logger -t premier-router "Scheduled Router UI update failed"' \
     > "$expected"
   cmp -s "$expected" "$cron"
   before="$(sha256sum "$cron" | awk '{ print $1 }')"
@@ -783,7 +832,7 @@ EOF
   printf "AUTO_UPDATE='0'\nAUTO_SCHEDULE='Sunday 04:17'\n" > \
     "$package_root/etc/vpn-ui-update.conf"
   run_package_script postinst
-  grep -Fqx '*/1 * * * * /usr/sbin/vpn-ui auto-tick >/tmp/vpn-ui-auto.log 2>&1' "$cron"
+  grep -Fqx '*/1 * * * * /usr/sbin/vpn-ui auto-tick >/dev/null 2>&1 || logger -t premier-router "Scheduled VPN operation failed"' "$cron"
   [ "$(wc -l < "$cron" | tr -d ' ')" = 1 ]
 
   reset_package_root
@@ -836,6 +885,28 @@ EOF
 
 test_core_package_cron_scripts
 stage core-package-managed-cron-scripts
+if [ "$APP_VERSION" = 0.7.13 ]; then
+  release_manifest="$TMP_ROOT/release/router-release-manifest.json"
+  for invocation in manual auto; do
+    reset_source 0.7.10
+    result=0
+    run_update "$invocation" || result=$?
+    [ "$result" = 23 ]
+    transaction="$(cat "$FAKE_ROOT/root/premier-router-updates/active-transaction")"
+    journal="$FAKE_ROOT/root/premier-router-updates/$transaction/state.json"
+    jq -e '.state == "failed_before_mutation" and .mutation_started == false' "$journal" >/dev/null
+  done
+  stage signed-managed-release-refuses-unmanaged-invocations
+  # The remaining historical transaction cases need an explicit synthetic
+  # offer. This file is signed only by the ephemeral test key.
+  jq --slurpfile history "$ROOT_DIR/release/transition-matrix.json" '
+    .transitions = ([$history[0].baselines[] | select(.published_release) |
+      {source_version:.version, source_protocol:1,
+       mode:(if .adapter == "none" then "rescue" else "compatibility-adapter" end)}])
+  ' "$release_manifest" > "$release_manifest.fixture"
+  mv "$release_manifest.fixture" "$release_manifest"
+  "$USIGN_BIN" -S -s "$SECRET" -m "$release_manifest" -x "$release_manifest.sig"
+fi
 probe_exact_space_requirements
 run_exact_space_case persistent-below "$((PERSISTENT_REQUIRED_BYTES - 1))" "$TMP_REQUIRED_BYTES" fail
 run_exact_space_case exact-both "$PERSISTENT_REQUIRED_BYTES" "$TMP_REQUIRED_BYTES" pass
@@ -1061,6 +1132,7 @@ expect_rc5_target_drift_rolled_back() {
 }
 
 REAL_SORT_BIN="$(command -v sort)"
+REAL_STAT_BIN="$(command -v stat)"
 ORIGINAL_PATH="$PATH"
 BUSYBOX_BIN_DIR="$TMP_ROOT/busybox-minimal-bin"
 BUSYBOX_SORT_LOG="$TMP_ROOT/busybox-sort.log"
@@ -1084,11 +1156,22 @@ exec "$REAL_SORT_BIN" "$@"
 EOF
 cat > "$BUSYBOX_BIN_DIR/stat" <<'EOF'
 #!/bin/sh
+set -eu
 printf '%s\n' "$*" >> "$BUSYBOX_STAT_LOG"
-exit 127
+[ "$#" -eq 3 ] && [ "$1" = -c ] || exit 127
+if "$REAL_STAT_BIN" -c "$2" "$3" 2>/dev/null; then
+  exit 0
+fi
+case "$2" in
+  '%a:%u:%g') format='%Lp:%u:%g' ;;
+  '%a') format='%Lp' ;;
+  '%Y') format='%m' ;;
+  *) exit 127 ;;
+esac
+exec "$REAL_STAT_BIN" -f "$format" "$3"
 EOF
 chmod 755 "$BUSYBOX_BIN_DIR/sort" "$BUSYBOX_BIN_DIR/stat"
-export REAL_SORT_BIN BUSYBOX_SORT_LOG BUSYBOX_SORT_REJECT_OUTPUT BUSYBOX_STAT_LOG
+export REAL_SORT_BIN REAL_STAT_BIN BUSYBOX_SORT_LOG BUSYBOX_SORT_REJECT_OUTPUT BUSYBOX_STAT_LOG
 PATH="$BUSYBOX_BIN_DIR:$ORIGINAL_PATH"
 export PATH
 BUSYBOX_SORT_REJECT_OUTPUT=0
@@ -1134,8 +1217,7 @@ run_supervisor rollback "$RC5_TRANSACTION"
   "$RC5_SOURCE_TRANSPARENT_SHA" ]
 [ "$(LC_ALL=C ls -ldn "$FAKE_ROOT/etc/init.d/xray-transparent" |
   awk '{ print $1 ":" $3 ":" $4 }')" = "$RC5_SOURCE_TRANSPARENT_METADATA" ]
-PATH="$ORIGINAL_PATH"
-export PATH
+BUSYBOX_SORT_REJECT_OUTPUT=0
 stage exact-rc5-reboot-metadata-bridge-busybox-sort
 
 prepare_rc5_reboot_transaction missing
@@ -1269,6 +1351,8 @@ prepare_rc5_reboot_transaction
 source_known_good="$(cat "$RC5_ROLLBACK/source-known-good-path")"
 printf '\n' >> "$source_known_good/premier-router-core_0.7.11~rc5-1_all.ipk"
 expect_rc5_bridge_rejected cached-core-ipk-tamper
+PATH="$ORIGINAL_PATH"
+export PATH
 stage rc5-reboot-bridge-negative-cases
 
 # A Valera-shaped manual configuration must survive candidate and changed-boot
@@ -1397,13 +1481,7 @@ grep -Fqx 'legacy-first-install:/etc/config/premier_router' \
   "$FAKE_ROOT/root/premier-router-updates/$transaction/rollback/protected-validation-transition"
 grep -Fq ' /etc/config/premier_router' \
   "$FAKE_ROOT/root/premier-router-updates/$transaction/rollback/protected-validation-source.fingerprint"
-if ! FAKE_ROOT="$FAKE_ROOT" PREMIER_ROUTER_HOST_TEST=1 \
-  PR_USIGN_BIN="$USIGN_BIN" \
-  VPN_UI_ROOT_PREFIX="$FAKE_ROOT" VPN_UI_UPDATE_LIB="$TMP_ROOT/release/router-update-lib.sh" \
-  VPN_UI_UPDATE_SELF="$TMP_ROOT/release/router-update-supervisor" \
-  VPN_UI_RELEASE_PUBLIC_KEY="$PUBLIC" VPN_UI_RELEASE_KEY_ID_FILE="$TMP_ROOT/release-key-id" \
-  VPN_UI_OPKG_BIN="$FAKE_OPKG" VPN_UI_SYSUPGRADE_BIN="$FAKE_SYSUPGRADE" \
-  sh "$TMP_ROOT/release/router-update-supervisor" rollback "$transaction"; then
+if ! run_supervisor rollback "$transaction"; then
   cat "$FAKE_ROOT/tmp/premier-router-update.log" >&2 2>/dev/null || true
   cat "$journal" >&2
   rollback_dir="$FAKE_ROOT/root/premier-router-updates/$transaction/rollback"
@@ -1432,12 +1510,7 @@ stage 0710-rolled-back
 ! find "$FAKE_ROOT/root/premier-router-updates" -name '*.new.*' -print | grep -q .
 
 # Idempotent exact-source rollback must validate without mutating into a false success.
-FAKE_ROOT="$FAKE_ROOT" PREMIER_ROUTER_HOST_TEST=1 \
-  PR_USIGN_BIN="$USIGN_BIN" \
-  VPN_UI_ROOT_PREFIX="$FAKE_ROOT" VPN_UI_UPDATE_LIB="$TMP_ROOT/release/router-update-lib.sh" \
-  VPN_UI_UPDATE_SELF="$TMP_ROOT/release/router-update-supervisor" \
-  VPN_UI_RELEASE_PUBLIC_KEY="$PUBLIC" VPN_UI_RELEASE_KEY_ID_FILE="$TMP_ROOT/release-key-id" \
-  VPN_UI_OPKG_BIN="$FAKE_OPKG" sh "$TMP_ROOT/release/router-update-supervisor" rollback "$transaction"
+run_supervisor rollback "$transaction"
 stage idempotent-rollback
 [ ! -d "$FAKE_ROOT/root/premier-router-updates/update.lock" ]
 
@@ -1469,16 +1542,17 @@ stage package-failure-rollback
 
 # Lock ownership, race refusal, token checks, and stale recovery.
 LOCK_ROOT="$TMP_ROOT/lock-root"
-mkdir -p "$LOCK_ROOT/proc/sys/kernel/random" "$LOCK_ROOT/proc/$$" "$LOCK_ROOT/root" "$LOCK_ROOT/tmp"
+mkdir -p "$LOCK_ROOT/proc/sys/kernel/random" "$LOCK_ROOT/root" "$LOCK_ROOT/tmp"
 printf 'lock-boot\n' > "$LOCK_ROOT/proc/sys/kernel/random/boot_id"
-printf '1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 4242\n' > "$LOCK_ROOT/proc/$$/stat"
 VPN_UI_UPDATE_SOURCE_ONLY=1 PREMIER_ROUTER_HOST_TEST=1 VPN_UI_ROOT_PREFIX="$LOCK_ROOT" \
   VPN_UI_UPDATE_LIB="$ROOT_DIR/luci-vpn-ui/files/usr/libexec/premier-router/update-lib.sh" \
-  sh -c '
+  sh -ec '
+    mkdir -p "$VPN_UI_ROOT_PREFIX/proc/$$"
+    printf "%s\n" "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 4242" \
+      > "$VPN_UI_ROOT_PREFIX/proc/$$/stat"
     . "$1"
     lock_acquire token-one
-    ! lock_acquire token-two
-    ! lock_release wrong-token
+    if lock_acquire token-two || lock_release wrong-token; then exit 1; fi
     lock_release token-one
     lock_release token-one || true
     [ ! -d "$LOCK_DIR" ]
@@ -1489,7 +1563,7 @@ VPN_UI_UPDATE_SOURCE_ONLY=1 PREMIER_ROUTER_HOST_TEST=1 VPN_UI_ROOT_PREFIX="$LOCK
     mkdir -p "$LOCK_DIR"
     printf "token=old-boot\npid=%s\nboot_id=previous-boot\nstart_id=4242\n" "$$" > "$LOCK_DIR/owner"
     lock_acquire token-after-boot-change
-    ! lock_release old-boot
+    if lock_release old-boot; then exit 1; fi
     lock_release token-after-boot-change
     generated="$(random_token)"
     [ "${#generated}" -eq 64 ]
