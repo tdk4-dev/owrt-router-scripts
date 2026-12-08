@@ -183,7 +183,7 @@ managed_compact_restore_xray() (
 )
 
 managed_compact_xray_proof() (
-  local package="$1" manifest="$2" assets="$3" probe="$TXN_DIR/.xray-flash-probe"
+  local package="$1" manifest="$2" assets="$3" core="${4:-}" probe="$TXN_DIR/.xray-flash-probe"
   local source_manifest="$TXN_DIR/rollback/source-manifest.json" source_dir
   local companion="$assets/xray-dependency.json" expected_size expected_sha
   local forward rollback dependencies=0 file floor before during after
@@ -205,16 +205,24 @@ managed_compact_xray_proof() (
   floor=$((8388608 + forward + rollback + dependencies))
   before="$(filesystem_free_bytes "$TXN_DIR")" || exit 1
   [ ! -e "$probe" ] && [ ! -L "$probe" ] || exit 1
-  trap 'rm -f "$probe"; sync' EXIT
-  trap 'exit 1' HUP INT TERM
-  tar -xzOf "$package" ./data.tar.gz | tar -xzOf - ./usr/bin/xray |
-    managed_flash_write "$probe" "$floor" || exit 1
-  [ "$(pr_size "$probe")" = "$expected_size" ] &&
-    [ "$(pr_sha256 "$probe")" = "$expected_sha" ] || exit 1
-  during="$(filesystem_free_bytes "$TXN_DIR")" || exit 1
-  rm -f "$probe" && sync || exit 1
-  after="$(filesystem_free_bytes "$TXN_DIR")" || exit 1
-  [ "$before" -gt "$during" ] && [ "$after" -ge "$((before - during + floor))" ] || exit 1
+  if [ -n "$core" ] && package_xray_preflight "$core"; then
+    # The same predicate guards the actual Xray install. Reserve all app,
+    # prerequisite and rollback space while retaining the verified source inode.
+    [ "$before" -ge "$floor" ] || exit 1
+    during="$before"
+    after="$before"
+  else
+    trap 'rm -f "$probe"; sync' EXIT
+    trap 'exit 1' HUP INT TERM
+    tar -xzOf "$package" ./data.tar.gz | tar -xzOf - ./usr/bin/xray |
+      managed_flash_write "$probe" "$floor" || exit 1
+    [ "$(pr_size "$probe")" = "$expected_size" ] &&
+      [ "$(pr_sha256 "$probe")" = "$expected_sha" ] || exit 1
+    during="$(filesystem_free_bytes "$TXN_DIR")" || exit 1
+    rm -f "$probe" && sync || exit 1
+    after="$(filesystem_free_bytes "$TXN_DIR")" || exit 1
+    [ "$before" -gt "$during" ] && [ "$after" -ge "$((before - during + floor))" ] || exit 1
+  fi
   {
     printf '{"mode":"compact-ubifs","working_floor_bytes":%s,' "$floor"
     printf '"package_sha256":"%s",' "$(pr_sha256 "$package")"
@@ -359,11 +367,16 @@ managed_xray_apply() {
   fi
   set -- --nodeps --force-reinstall
   if managed_compact_transaction; then
-    managed_compact_xray_quiesce && managed_compact_detach_xray || return 1
     if managed_compact_capsule; then
       # The verified compressed recovery artifact is already durable and the
       # boot rollback is armed. Prove allocation after freeing the old inode.
+      managed_compact_xray_quiesce && managed_compact_detach_xray || return 1
       managed_compact_xray_proof "$package" "$manifest" "$assets" || return 1
+    else
+      # A zero-allocation receipt permits no Xray write. If the installed
+      # runtime no longer matches, fail before stopping or detaching it.
+      managed_compact_xray_room "$package" before || return 1
+      managed_compact_xray_quiesce && managed_compact_detach_xray || return 1
     fi
     managed_compact_xray_room "$package" before || return 1
     IPKG_NO_SCRIPT=1 managed_compact_opkg_install "$@" --force-space "$package" >> "$LOG_FILE" 2>&1 &&

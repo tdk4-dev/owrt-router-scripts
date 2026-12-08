@@ -99,6 +99,44 @@ fi
 [ ! -e "$TXN_DIR/.xray-flash-probe" ]
 [ "$(pr_sha256 "$ROOT_PREFIX/usr/bin/xray")" = "$source_sha" ]
 
+(
+  # With the candidate Xray already installed, the constrained transaction
+  # needs only the native app/rollback allowance and the full 8 MiB reserve.
+  printf 'required_xray_version=26.11.9-r1\nrequired_xray_arm64=%s\n' "$target_sha" > "$work/preinst"
+  tar -czf "$work/control.tar.gz" -C "$work" ./preinst
+  tar -czf "$work/core.ipk" -C "$work" ./control.tar.gz
+  J_TARGET_APP_VERSION=0.7.13
+  J_SOURCE_APP_VERSION=0.7.13
+  pr_detect_target() { printf 'mediatek/filogic\n'; }
+  installed_xray_status() {
+    [ "$*" = 'status xray-core' ] || return 1
+    printf 'Status: install user installed\nVersion: 26.11.9-r1\n'
+  }
+  OPKG_BIN=installed_xray_status
+  if managed_compact_xray_proof "$work/candidate.ipk" "$work/manifest" "$TXN_DIR/downloads" "$work/core.ipk"; then
+    printf 'A mismatched installed executable still needs a full allocation proof\n' >&2
+    exit 1
+  fi
+  mv "$ROOT_PREFIX/usr/bin/xray" "$work/source-xray"
+  trap 'mv -f "$work/source-xray" "$ROOT_PREFIX/usr/bin/xray"' EXIT
+  ln "$work/signed/usr/bin/xray" "$ROOT_PREFIX/usr/bin/xray"
+  managed_compact_xray_proof "$work/candidate.ipk" "$work/manifest" "$TXN_DIR/downloads" "$work/core.ipk"
+  jq -e '.mode == "compact-ubifs" and .probe_allocated_bytes == 0 and
+    .working_floor_bytes == (8388608 + 2 * 671744)' "$TXN_DIR/reservation.json" >/dev/null
+  [ ! -e "$TXN_DIR/.xray-flash-probe" ]
+  managed_xray_apply "$work/candidate.ipk" "$work/core.ipk"
+  [ "$ROOT_PREFIX/usr/bin/xray" -ef "$work/signed/usr/bin/xray" ]
+  if managed_compact_xray_room "$work/candidate.ipk" before; then
+    printf 'A no-write reservation must never authorize forced Xray installation\n' >&2
+    exit 1
+  fi
+  stock_free_bytes=$((8 * 1024 * 1024))
+  if managed_compact_xray_proof "$work/candidate.ipk" "$work/manifest" "$TXN_DIR/downloads" "$work/core.ipk"; then
+    printf 'An installed Xray does not waive the app and rollback space floor\n' >&2
+    exit 1
+  fi
+)
+
 stock_free_bytes=$((32 * 1024 * 1024))
 sed 's/[a-f0-9]\{64\}/0000000000000000000000000000000000000000000000000000000000000000/' \
   "$TXN_DIR/downloads/xray-dependency.json" > "$work/bad-companion"

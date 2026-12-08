@@ -2708,7 +2708,7 @@ apply_verified_assets() {
   prepare_rollback ||
     fail_before_mutation 33 "exact application rollback preparation failed" || return $?
   if [ -n "${MANAGED_TMP:-}" ] && ! managed_compact_capsule; then
-    managed_compact_xray_proof "$xray_package" "$manifest" "$TXN_DIR/downloads" ||
+    managed_compact_xray_proof "$xray_package" "$manifest" "$TXN_DIR/downloads" "$core" ||
       fail_before_mutation 26 "verified candidate and retained rollback do not fit the stock overlay" || return $?
   fi
   set_state snapshot_ready || return 34
