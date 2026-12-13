@@ -1,5 +1,4 @@
 #!/bin/sh
-# Manual courier only. No timer, network listener or boot hook.
 set -eu
 umask 077
 here=$(dirname "$0")
@@ -7,59 +6,121 @@ state=/etc/premier-split
 config=/etc/xray/exit-st-cf.json
 mode=${1:-preview}
 case "$mode" in
-    preview|apply|restore) ;;
+    preview|apply|restore|boot) ;;
     fixture) state=$PWD; config=$PWD/fixture ;;
     *) exit 2 ;;
 esac
-hash() { sha256sum "$1" | cut -d' ' -f1; }
+. "$here/transaction.sh"
+work=$(mktemp -d /tmp/premier-split.XXXXXX)
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+fail() { echo "$1" >&2; exit 1; }
+guard() {
+    nft list chain inet premier_split_guard forwarding 2>/dev/null |
+        grep -Eq 'iifname "br-lan" counter packets [0-9]+ bytes [0-9]+ drop'
+}
 health() {
-    pidof xray >/dev/null && nft list table inet xray_transparent >/dev/null &&
-        ip -4 route show | grep -q '^default ' && "$state/health"
+    guard && pidof xray >/dev/null &&
+        nft list table inet xray_transparent >/dev/null &&
+        ip -4 route show | grep -q '^default ' &&
+        timeout -s KILL 10 "$state/health"
 }
 restart() {
-    /etc/init.d/xray restart >/dev/null 2>&1 && sleep 3 && health
+    guard && timeout -s KILL 15 /etc/init.d/xray restart >/dev/null 2>&1 &&
+        sleep 2 && health
 }
-. "$here/transaction.sh"
-work=/tmp/premier-split.lock
-mkdir /tmp/premier-split.lock
-pending=no
-trap finish EXIT
-trap 'exit 1' INT TERM HUP
-if [ "$mode" = restore ]; then
-    backup="$state/$(cat "$state/backup-id")"
-    restore
-    exit
+if [ "$mode" != fixture ]; then
+    [ -d "$state" ] || exit 1
+    exec 9>"$state/lock"
+    flock -n 9 || exit 75
+    # Use the same advisory locks as the normal VPN Panel and package updater.
+    for lock in /root/premier-router-updates/update.lock.guard /etc/premier-router/xray-transactions/lock.guard; do
+        mkdir -p "$(dirname "$lock")"
+    done
+    exec 7>>/root/premier-router-updates/update.lock.guard
+    exec 8>>/etc/premier-router/xray-transactions/lock.guard
+    flock -n 7 && flock -n 8 || fail 'VPN Panel is busy'
+    if [ "$mode" = boot ] || [ "$mode" = restore ]; then
+        restore_pending || fail 'Recovery failed. Keep the forwarding guard armed.'
+        exit
+    fi
+    [ ! -e "$state/pending" ] || fail 'Interrupted activation. Recover first.'
+    [ ! -e "$state/current" ] || fail 'Legacy activation state requires supervised migration'
+    [ ! -e /root/premier-router-updates/active-transaction ] || fail 'Router update pending'
 fi
+mkdir "$work/bundle"
 for file in manifest signature rules; do
-    cp "$2/$file" "$work/$file"
+    cp "$2/$file" "$work/bundle/$file"
 done
-usign -V -p "$state/public" -m "$work/manifest" -x "$work/signature"
-field() { jsonfilter -i "$work/manifest" -e "@.$1"; }
-[ "$(field version)" = 1 ]
-[ "$(field rules)" = "$(hash "$work/rules")" ]
-rev=$(field revision)
+rev=$(jsonfilter -i "$work/bundle/manifest" -e '@.revision')
+number "$rev" && [ "$rev" -gt 0 ] && verify_bundle "$work/bundle" "$rev" ||
+    fail 'Invalid signed revision'
 old=0
-if [ -f "$state/current" ]; then old=$(cat "$state/current"); fi
-[ "$rev" -gt "$old" ]
-previous=
-if [ "$old" != 0 ]; then previous="$state/rules.$old"; fi
-before=$(hash "$config")
-ucode "$here/merge.uc" "$config" "$work/rules" "$previous" >"$work/candidate.json"
-xray run -test -c "$work/candidate.json" >"$work/test" 2>&1 || { echo 'Invalid Xray candidate' >&2; exit 1; }
-echo "Preview $rev $(hash "$work/candidate.json")"
+high=0
 if [ "$mode" = fixture ]; then
-    cp "$work/candidate.json" candidate
-    exit
+    [ ! -f current ] || old=$(cat current)
+    high=$old
+else
+    [ ! -f "$state/active" ] || old=$(cat "$state/active")
+    [ ! -f "$state/high-water" ] || high=$(cat "$state/high-water")
 fi
+number "$old" && number "$high" && [ "$high" -ge "$old" ] &&
+    [ "$rev" -gt "$high" ] || fail 'Stale revision or invalid state'
+previous=
+if [ "$old" != 0 ]; then
+    if [ "$mode" = fixture ]; then previous="$state/rules.$old"
+    else
+        verify_bundle "$state/bundle.$old" "$old" || fail 'Invalid last-known-good bundle'
+        previous="$state/bundle.$old/rules"
+    fi
+fi
+[ -s "$config" ] || fail "Missing active config"
+before=$(hash "$config")
+if [ "$mode" != fixture ] && [ "$old" != 0 ]; then
+    [ "$before" = "$(hash "$state/transaction.$old/candidate.json")" ] ||
+        fail 'VPN Panel configuration drift'
+fi
+ucode "$here/merge.uc" "$config" "$work/bundle/rules" "$previous" >"$work/candidate.json"
+validate_xray "$work/candidate.json"
+candidate=$(hash "$work/candidate.json")
+echo "Preview $rev $candidate"
+if [ "$mode" = fixture ]; then cp "$work/candidate.json" candidate; exit; fi
 [ "$mode" = apply ] || exit 0
-[ "$(cat /tmp/sysinfo/model)" = 'Xiaomi Mi Router AX3000T' ]
+[ "$(cat /tmp/sysinfo/board_name)" = xiaomi,mi-router-ax3000t ]
 [ "$(cat /sys/class/net/br-lan/address)" = "$(cat "$state/mac")" ]
 [ "$(cat /usr/share/vpn-ui/version)" = "$(cat "$state/version")" ]
 [ "$(df -k /overlay | awk 'END{print $4}')" -gt 8192 ]
-[ "$(hash "$work/candidate.json")" = "$3" ]
-[ "$(cat "$state/approved-base")" = "$before" ]
+[ "$(cat "$state/approved-base")" = "$before" ] && [ "$candidate" = "$3" ]
+guard && [ -e /etc/rc.d/S18premier-split-recovery ] || fail 'Forwarding guard is required'
+ubus call service list '{"name":"premier-split-recovery"}' |
+    jsonfilter -e '@["premier-split-recovery"].instances.instance1.running' |
+    grep -qx true || fail 'Independent watchdog is required'
 health
-backup=$(mktemp -d "$state/backup.$rev.XXXXXX")
-sysupgrade -b "$backup/system.tar.gz"
-tar tzf "$backup/system.tar.gz" >/dev/null
-activate
+txn="$state/transaction.$rev"
+# Reserve the revision before creating any persistent transaction files.
+put "$state/high-water" "$rev"
+mkdir "$txn"
+timeout -s KILL 30 sysupgrade -b "$txn/system.tar.gz"
+tar tzf "$txn/system.tar.gz" >/dev/null
+cp "$config" "$txn/preimage.json"
+cp "$work/candidate.json" "$txn/candidate.json"
+printf '%s\n' "$old" >"$txn/active"
+(cd "$txn" && sha256sum preimage.json candidate.json active >receipt)
+mv "$work/bundle" "$state/bundle.$rev"
+sync
+put "$state/pending" "$rev"
+# Recheck both snapshots after backup and immediately before replacing live bytes.
+[ "$(hash "$config")" = "$before" ] &&
+    [ "$(hash "$txn/preimage.json")" = "$before" ] &&
+    validate_xray "$txn/candidate.json" &&
+    [ "$(hash "$txn/candidate.json")" = "$candidate" ] &&
+    [ "$(hash "$config")" = "$before" ] || fail 'Config changed during staging'
+replace_config "$txn/candidate.json"
+if ! restart; then
+    restore_pending || fail 'Recovery failed. Keep the forwarding guard armed.'
+    exit 1
+fi
+[ "$(hash "$config")" = "$candidate" ] || fail 'VPN Panel changed active config'
+put "$state/active" "$rev"
+clear_pending
+echo "Applied $rev"

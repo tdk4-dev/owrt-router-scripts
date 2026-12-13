@@ -17,9 +17,11 @@ with tarfile.open(sys.argv[1], "r:gz") as package:
         assert check(control) == {"./control"}
     with tarfile.open(fileobj=package.extractfile("./data.tar.gz"), mode="r:gz") as data:
         prefix = "./usr/lib/premier-split/"
-        names = ("sync", "transaction.sh", "merge.uc")
-        assert check(data) == {prefix + name for name in names}
+        names = ("sync", "transaction.sh", "merge.uc", "guard.nft", "watchdog")
+        assert check(data) == {prefix + name for name in names} | {"./etc/init.d/premier-split-recovery"}
         assert data.getmember(prefix + "sync").mode & 0o111
+        assert data.getmember("./etc/init.d/premier-split-recovery").mode & 0o111
+        assert data.extractfile("./etc/init.d/premier-split-recovery").read() == Path("recovery.init").read_bytes()
         for name in names:
             assert data.extractfile(prefix + name).read() == Path(name).read_bytes()
 print("PASS archive format, payload and executable mode")

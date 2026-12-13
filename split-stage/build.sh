@@ -1,18 +1,20 @@
 #!/bin/sh
 set -eu
 export COPYFILE_DISABLE=1
-out=$PWD/premier-split-stage_1-4_all.ipk
+out=$PWD/premier-split-stage_1-6_all.ipk
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/data/usr/lib/premier-split" "$work/control"
-cp merge.uc sync transaction.sh "$work/data/usr/lib/premier-split/"
-chmod 755 "$work/data/usr/lib/premier-split/sync"
+cp merge.uc sync transaction.sh watchdog guard.nft "$work/data/usr/lib/premier-split/"
+mkdir -p "$work/data/etc/init.d"
+cp recovery.init "$work/data/etc/init.d/premier-split-recovery"
+chmod 755 "$work/data/usr/lib/premier-split/sync" "$work/data/usr/lib/premier-split/watchdog" "$work/data/etc/init.d/premier-split-recovery"
 cat >"$work/control/control" <<END
 Package: premier-split-stage
-Version: 1-4
+Version: 1-6
 Architecture: all
 Maintainer: Premier
-Depends: usign, ucode, ucode-mod-fs, jsonfilter
+Depends: flock, coreutils-timeout, usign, ucode, ucode-mod-fs, jsonfilter
 Description: Manual signed routing preview and activation for the staging bench
 END
 cd "$work"

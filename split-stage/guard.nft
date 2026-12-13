@@ -1,0 +1,6 @@
+table inet premier_split_guard {
+    chain forwarding {
+        type filter hook forward priority -310; policy accept;
+        iifname "br-lan" counter drop
+    }
+}

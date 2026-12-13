@@ -1,0 +1,12 @@
+#!/bin/sh
+while :; do
+    if [ -f /etc/premier-split/pending ]; then
+        /usr/lib/premier-split/sync restore
+        status=$?
+        if [ "$status" != 0 ] && [ "$status" != 75 ]; then
+            logger -t premier-split 'Recovery pending. Keep guard armed.'
+            sleep 30
+        fi
+    fi
+    sleep 2
+done

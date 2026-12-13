@@ -4,6 +4,12 @@ import { readfile } from 'fs';
 function check(ok) {
     if (!ok) die("Unsupported VPN baseline\n");
 }
+if (ARGV[0] == '--validate') {
+    let validation = json(readfile(ARGV[1]));
+    validation.log = { loglevel: 'warning' };
+    printf('%J\n', validation);
+    exit(0);
+}
 let config = json(readfile(ARGV[0]));
 let rules = json(readfile(ARGV[1]));
 let previous = ARGV[2] ? json(readfile(ARGV[2])) : null;

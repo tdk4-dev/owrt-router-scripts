@@ -1,0 +1,14 @@
+#!/bin/sh /etc/rc.common
+START=18
+USE_PROCD=1
+
+start_service() {
+    [ -f /etc/premier-split/armed ] || return 0
+    nft list table inet premier_split_guard >/dev/null 2>&1 ||
+        nft -f /usr/lib/premier-split/guard.nft || return 1
+    /usr/lib/premier-split/sync boot || logger -t premier-split 'Boot recovery incomplete'
+    procd_open_instance
+    procd_set_param command /usr/lib/premier-split/watchdog
+    procd_set_param respawn
+    procd_close_instance
+}
