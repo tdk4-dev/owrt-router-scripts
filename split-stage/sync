@@ -1,0 +1,65 @@
+#!/bin/sh
+# Manual courier only. No timer, network listener or boot hook.
+set -eu
+umask 077
+here=$(dirname "$0")
+state=/etc/premier-split
+config=/etc/xray/exit-st-cf.json
+mode=${1:-preview}
+case "$mode" in
+    preview|apply|restore) ;;
+    fixture) state=$PWD; config=$PWD/fixture ;;
+    *) exit 2 ;;
+esac
+hash() { sha256sum "$1" | cut -d' ' -f1; }
+health() {
+    pidof xray >/dev/null && nft list table inet xray_transparent >/dev/null &&
+        ip -4 route show | grep -q '^default ' && "$state/health"
+}
+restart() {
+    /etc/init.d/xray restart >/dev/null 2>&1 && sleep 3 && health
+}
+. "$here/transaction.sh"
+work=/tmp/premier-split.lock
+mkdir /tmp/premier-split.lock
+pending=no
+trap finish EXIT
+trap 'exit 1' INT TERM HUP
+if [ "$mode" = restore ]; then
+    backup="$state/$(cat "$state/backup-id")"
+    restore
+    exit
+fi
+for file in manifest signature rules; do
+    cp "$2/$file" "$work/$file"
+done
+usign -V -p "$state/public" -m "$work/manifest" -x "$work/signature"
+field() { jsonfilter -i "$work/manifest" -e "@.$1"; }
+[ "$(field version)" = 1 ]
+[ "$(field rules)" = "$(hash "$work/rules")" ]
+rev=$(field revision)
+old=0
+if [ -f "$state/current" ]; then old=$(cat "$state/current"); fi
+[ "$rev" -gt "$old" ]
+previous=
+if [ "$old" != 0 ]; then previous="$state/rules.$old"; fi
+before=$(hash "$config")
+ucode "$here/merge.uc" "$config" "$work/rules" "$previous" >"$work/candidate.json"
+xray run -test -c "$work/candidate.json" >"$work/test" 2>&1 || { echo 'Invalid Xray candidate' >&2; exit 1; }
+echo "Preview $rev $(hash "$work/candidate.json")"
+if [ "$mode" = fixture ]; then
+    cp "$work/candidate.json" candidate
+    exit
+fi
+[ "$mode" = apply ] || exit 0
+[ "$(cat /tmp/sysinfo/model)" = 'Xiaomi Mi Router AX3000T' ]
+[ "$(cat /sys/class/net/br-lan/address)" = "$(cat "$state/mac")" ]
+[ "$(cat /usr/share/vpn-ui/version)" = "$(cat "$state/version")" ]
+[ "$(df -k /overlay | awk 'END{print $4}')" -gt 8192 ]
+[ "$(hash "$work/candidate.json")" = "$3" ]
+[ "$(cat "$state/approved-base")" = "$before" ]
+health
+backup=$(mktemp -d "$state/backup.$rev.XXXXXX")
+sysupgrade -b "$backup/system.tar.gz"
+tar tzf "$backup/system.tar.gz" >/dev/null
+activate
