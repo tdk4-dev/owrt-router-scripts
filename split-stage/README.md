@@ -67,3 +67,16 @@ were unchanged. Host loopback requests through generated routing used
 VLESS, local, VLESS. Unmatched IPv6 always used VLESS, and protected
 requests failed with VLESS unavailable. No live installation, real WAN
 egress, reboot, firewall failure or mobile acceptance is claimed.
+
+### Package installation checkpoint
+
+Avoid the original 1-3 archive. macOS tar wrote PAX metadata which OpenWrt
+24.10.5 opkg reported as unknown typeflag 0x78. Even with exit status zero
+and the package listed, the expected runtime directory was missing.
+Version 1-4 uses ustar for all three layers. After building, run
+`python3 test-package.py premier-split-stage_1-4_all.ipk` from this directory.
+Check the real installed files against the source hashes, the executable
+bit and the package file list. On a disposable x86 OpenWrt guest the
+1-4 payload matched all three source files. Upgrading a previously broken
+install can report stale PAX path removal warnings. No physical installation
+is qualified by the VM result.

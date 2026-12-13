@@ -1,0 +1,25 @@
+"""Check all three archives. opkg can return success with missing PAX members."""
+import sys
+import tarfile
+from pathlib import Path
+
+
+def check(archive):
+    members = archive.getmembers()
+    if any(member.pax_headers or not (member.isfile() or member.isdir()) for member in members):
+        raise ValueError("Unsupported tar metadata")
+    return {member.name for member in members if member.isfile()}
+
+
+with tarfile.open(sys.argv[1], "r:gz") as package:
+    assert check(package) == {"./control.tar.gz", "./data.tar.gz", "./debian-binary"}
+    with tarfile.open(fileobj=package.extractfile("./control.tar.gz"), mode="r:gz") as control:
+        assert check(control) == {"./control"}
+    with tarfile.open(fileobj=package.extractfile("./data.tar.gz"), mode="r:gz") as data:
+        prefix = "./usr/lib/premier-split/"
+        names = ("sync", "transaction.sh", "merge.uc")
+        assert check(data) == {prefix + name for name in names}
+        assert data.getmember(prefix + "sync").mode & 0o111
+        for name in names:
+            assert data.extractfile(prefix + name).read() == Path(name).read_bytes()
+print("PASS archive format, payload and executable mode")
