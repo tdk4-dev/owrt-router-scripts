@@ -20,9 +20,12 @@ profile digest and requires renewal of the operator record.
 The existing Panel pool controls candidate order. Automatic switching is
 off by default. Country crossing is off unless the operator sets
 `AUTO_CROSS_COUNTRY=1` in the existing auto configuration. Failure
-hysteresis is two or three consecutive failing ticks. The prior default
-of three remains. The two-tick setting permits testing the 60–90 second
-target on the current cron cadence. A 120-second cooldown covers failed
+hysteresis is two or three consecutive failed checks. The default is three.
+An ordinary healthy check still runs once per minute. A dual-origin failure
+triggers confirmation inside the same cron invocation, with a two-second gap
+between checks and independent four-second requests to both origins during
+confirmation. Either successful origin clears the strike count. The reserve
+validation and post-apply checks retain their existing budgets. A 120-second cooldown covers failed
 apply attempts and successful switches. Periodic return to the first
 eligible priority is opt-in and uses the existing periodic interval.
 The selected profile and the last attempted transition survive reboot.

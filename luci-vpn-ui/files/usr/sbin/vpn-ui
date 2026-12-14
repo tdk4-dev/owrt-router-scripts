@@ -3815,24 +3815,37 @@ load_health_policy() {
 }
 
 health_response() {
-  local proxy="$1" password="$2" body="$3" status digest
+  local proxy="$1" password="$2" body="$3" timeout="${4:-8}" status digest
   set --
   [ -z "$password" ] || set -- --proxy-user "probe:$password"
   status="$(LC_ALL=C curl -q -4 -fsS --proto '=https' --noproxy '' \
-    --connect-timeout 4 --max-time 8 --max-filesize "$HEALTH_BYTES" \
+    --connect-timeout 4 --max-time "$timeout" --max-filesize "$HEALTH_BYTES" \
     --proxy "$proxy" "$@" -o "$body" -w '%{http_code}' "$HEALTH_URL" 2>/dev/null)" || return 1
   [ "$status" = 200 ] && [ "$(wc -c < "$body" | tr -d ' ')" = "$HEALTH_BYTES" ] || return 1
   digest="$(sha256sum "$body")" || return 1
   [ "${digest%% *}" = "$HEALTH_SHA256" ]
 }
 
-active_profile_health() (
-  for target in "$AUTO_HEALTH_POLICY" "$AUTO_HEALTH_ALTERNATE"; do
-    read_health_target "$target" || exit 1
-    health_response socks5h://127.0.0.1:11808 '' "$RUNTIME_WORK/active-health.body" && exit 0
-  done
-  exit 1
+active_health_target() (
+  read_health_target "$1" || exit 1
+  health_response socks5h://127.0.0.1:11808 '' "$RUNTIME_WORK/$2.body" "$3"
 )
+
+active_profile_health() {
+  local timeout="${1:-8}"
+  active_health_target "$AUTO_HEALTH_POLICY" active-health "$timeout" ||
+    active_health_target "$AUTO_HEALTH_ALTERNATE" alternate-health "$timeout"
+}
+
+# A suspected fault justifies trying both origins at once. Each probe owns
+# its output file, and both are reaped before any profile can be changed.
+confirm_active_profile_health() {
+  local primary_pid alternate_ok=0
+  active_health_target "$AUTO_HEALTH_POLICY" active-health 4 &
+  primary_pid="$!"
+  active_health_target "$AUTO_HEALTH_ALTERNATE" alternate-health 4 && alternate_ok=1
+  wait "$primary_pid" || [ "$alternate_ok" = 1 ]
+}
 
 auto_profile_country() {
   local id="$1" config="$PROFILE_DIR/$1.conf" digest
@@ -4849,6 +4862,11 @@ auto_switch() {
   write_auto_state "$to" 0
 }
 
+auto_probe_ready() {
+  service_enabled xray-transparent && transparent_running &&
+    [ "$(ip -4 route show default 2>/dev/null | wc -l)" -gt 0 ]
+}
+
 cmd_auto_tick() {
   local selected country best_id last now fail_count first_only=false
   load_auto_config
@@ -4860,30 +4878,40 @@ cmd_auto_tick() {
   elif ! discover_active_xray_config || [ "$ACTIVE_XRAY_CONFIG" != "$NATIVE_XRAY_CONFIG" ]; then
     return 0
   fi
-  service_enabled xray-transparent && transparent_running || return 0
   selected="$(cat "$SELECTED_FILE" 2>/dev/null)" || return 0
   country="$(auto_profile_country "$selected")" || return 0
-  [ "$(ip -4 route show default 2>/dev/null | wc -l)" -gt 0 ] || return 0
   init_state
-  now="$(date +%s)"
-  read_auto_state "$selected"
-  if active_profile_health; then
+  if ! auto_probe_ready; then
+    write_auto_state "$selected" 0
+    return $?
+  fi
+  last="$(auto_last_switch)" || last=0
+  if active_profile_health 4; then
     write_auto_state "$selected" 0 || return 1
     [ "$AUTO_PERIODIC" = 1 ] || return 0
-    last="$(auto_last_switch)" || last=0
-    [ "$now" -ge "$((last + AUTO_PERIODIC_HOURS * 3600))" ] || return 0
+    [ "$(date +%s)" -ge "$((last + AUTO_PERIODIC_HOURS * 3600))" ] || return 0
     first_only=true
   else
     [ "$AUTO_FAILOVER" = 1 ] || return 0
+    read_auto_state "$selected"
     if [ "$fail_count" -lt "$AUTO_FAILURE_LIMIT" ]; then
       fail_count=$((fail_count + 1))
+      write_auto_state "$selected" "$fail_count" || return 1
     fi
-    write_auto_state "$selected" "$fail_count" || return 1
-    [ "$fail_count" -ge "$AUTO_FAILURE_LIMIT" ] || return 0
-    last="$(auto_last_switch)" || last=0
-    [ "$now" -ge "$((last + 120))" ] || return 0
+    [ "$(date +%s)" -ge "$((last + 120))" ] || return 0
+    while [ "$fail_count" -lt "$AUTO_FAILURE_LIMIT" ]; do
+      sleep 2
+      if ! auto_probe_ready || confirm_active_profile_health; then
+        write_auto_state "$selected" 0
+        return $?
+      fi
+      fail_count=$((fail_count + 1))
+      write_auto_state "$selected" "$fail_count" || return 1
+    done
+    auto_probe_ready || return 0
   fi
   # The native renderer and probe sandbox remain shared with the existing Panel.
+  now="$(date +%s)"
   read_health_target "$AUTO_HEALTH_POLICY" || return 0
   best_id="$(best_pool_profile "$selected" "$country" "$first_only" "$((now + 30))")" || return 0
   auto_switch "$selected" "$best_id"

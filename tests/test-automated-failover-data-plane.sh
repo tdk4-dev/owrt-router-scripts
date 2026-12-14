@@ -56,6 +56,14 @@ load_profile_file() { profile="${1##*/}"; }
 active_profile_health() {
   case "$(cat "$SELECTED_FILE")" in primary) [ "$primary_healthy" = true ];; backup) [ "$backup_healthy" = true ];; esac
 }
+confirm_active_profile_health() {
+  printf '%s\n' confirmation >> "$TMP_ROOT/confirmations"
+  [ "${recovers_on_confirmation:-false}" = true ]
+}
+sleep() {
+  [ "$1" = 2 ]
+  printf '%s\n' gap >> "$TMP_ROOT/gaps"
+}
 with_profile_health_proxy() { [ "$profile" = backup.conf ] && [ "$backup_healthy" = true ]; }
 render_and_apply() {
   printf '%s\n' "$1" >> "$TMP_ROOT/switches"
@@ -75,14 +83,33 @@ AUTO_PERIODIC=0
 AUTO_FAILURE_LIMIT=2
 CONF
 
-# Multiple failures with no validated eligible reserve give no switch.
+# Healthy ticks make no extra requests or changes.
+primary_healthy=true
+backup_healthy=true
+(cmd_auto_tick)
+[ ! -e "$TMP_ROOT/confirmations" ]
+
+# A transient failure clears hysteresis in the same scheduled invocation.
 primary_healthy=false
+recovers_on_confirmation=true
+(cmd_auto_tick)
+read_auto_state primary
+[ "$fail_count" = 0 ]
+[ ! -e "$TMP_ROOT/switches" ]
+[ "$(wc -l < "$TMP_ROOT/confirmations" | tr -d ' ')" = 1 ]
+
+# Three strikes require two independently spaced confirmations in one tick.
+recovers_on_confirmation=false
 backup_healthy=false
-for tick in 1 2 3; do (cmd_auto_tick); done
+sed 's/AUTO_FAILURE_LIMIT=2/AUTO_FAILURE_LIMIT=3/' "$AUTO_CONFIG" > "$TMP_ROOT/auto-config"
+mv "$TMP_ROOT/auto-config" "$AUTO_CONFIG"
+(cmd_auto_tick)
 [ "$(cat "$SELECTED_FILE")" = primary ]
 [ ! -e "$TMP_ROOT/switches" ]
 read_auto_state primary
-[ "$fail_count" = 2 ]
+[ "$fail_count" = 3 ]
+[ "$(wc -l < "$TMP_ROOT/confirmations" | tr -d ' ')" = 3 ]
+[ "$(wc -l < "$TMP_ROOT/gaps" | tr -d ' ')" = 3 ]
 
 # Refreshed bytes cannot silently enter the allowlisted pool.
 cp "$PROFILE_DIR/backup.conf" "$TMP_ROOT/backup.orig"
@@ -96,12 +123,21 @@ cp "$TMP_ROOT/backup.orig" "$PROFILE_DIR/backup.conf"
 [ "$(cat "$TMP_ROOT/switches")" = backup ]
 [ -s "$AUTO_LAST_SWITCH" ]
 
+# Cooldown still holds during a fresh fault with a valid reserve.
+primary_healthy=true
+backup_healthy=false
+(cmd_auto_tick)
+[ "$(cat "$SELECTED_FILE")" = backup ]
+[ "$(wc -l < "$TMP_ROOT/confirmations" | tr -d ' ')" = 3 ]
+
 # A healthy path stays selected. A lone endpoint outage uses the other origin.
+backup_healthy=true
 for tick in 1 2; do (cmd_auto_tick); done
 [ "$(wc -l < "$TMP_ROOT/switches" | tr -d ' ')" = 1 ]
 ( health_response() { case "$HEALTH_URL" in https://other.example/*) return 0;; *) return 1;; esac; }
   unset -f active_profile_health
   . "$ROOT/luci-vpn-ui/files/usr/sbin/vpn-ui"
   health_response() { case "$HEALTH_URL" in https://other.example/*) return 0;; *) return 1;; esac; }
-  active_profile_health )
+  active_profile_health 4
+  confirm_active_profile_health )
 printf '%s\n' 'Verified payload, independent health fallback, bounded failover and hash-bound reserve'
