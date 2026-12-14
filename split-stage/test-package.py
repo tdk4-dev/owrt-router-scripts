@@ -8,6 +8,8 @@ def check(archive):
     members = archive.getmembers()
     if any(member.pax_headers or not (member.isfile() or member.isdir()) for member in members):
         raise ValueError("Unsupported tar metadata")
+    if any(member.uid != 0 or member.gid != 0 for member in members):
+        raise ValueError("Package members must be owned by root")
     return {member.name for member in members if member.isfile()}
 
 
