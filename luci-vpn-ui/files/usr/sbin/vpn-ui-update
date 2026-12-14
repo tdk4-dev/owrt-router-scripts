@@ -665,6 +665,28 @@ verify_update_manifest() {
     pr_verify_signature "$1" "$2" "$PR_TRUSTED_PUBLIC_KEY"
 }
 
+snapshot_source_rollback_key() {
+  local manifest="$1" signature="$2" key="$TXN_DIR/rollback/source-release.pub"
+  # Capture the key already authenticated for the installed source while the
+  # package-owned trust registry is still available.
+  atomic_from_stdin "$key" < "$PR_TRUSTED_PUBLIC_KEY" &&
+    verify_transaction_source_manifest "$manifest" "$signature"
+}
+
+verify_transaction_source_manifest() {
+  local manifest="$1" signature="$2" key="$TXN_DIR/rollback/source-release.pub"
+  local fingerprint
+  if [ ! -e "$key" ] && [ ! -L "$key" ]; then
+    verify_update_manifest "$manifest" "$signature" recovery
+    return $?
+  fi
+  regular_nonsymlink_file "$key" || return 1
+  fingerprint="$(pr_json_get "$manifest" '@.signing_key_fingerprint' '.signing_key_fingerprint // empty')"
+  [ -n "$fingerprint" ] &&
+    [ "$("${PR_USIGN_BIN:-usign}" -F -p "$key")" = "$fingerprint" ] &&
+    pr_verify_signature "$manifest" "$signature" "$key"
+}
+
 valid_transaction_id() {
   printf '%s\n' "$1" | grep -Eq '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$'
 }
@@ -1664,9 +1686,13 @@ restore_services() {
 }
 
 verify_source_package_set() {
-  local manifest="$1" signature="$2" directory="$3" index=0
+  local manifest="$1" signature="$2" directory="$3" trust="${4:-installed}" index=0
   local package filename size sha version architecture validator validator_sha core_ipk=""
-  verify_update_manifest "$manifest" "$signature" recovery || return 1
+  if [ "$trust" = rollback ]; then
+    verify_transaction_source_manifest "$manifest" "$signature" || return 1
+  else
+    verify_update_manifest "$manifest" "$signature" recovery || return 1
+  fi
   while [ "$index" -lt 3 ]; do
     package="$(pr_json_get "$manifest" "@.packages[$index].name" ".packages[$index].name // empty")"
     case "$index:$package" in
@@ -1705,6 +1731,9 @@ snapshot_ipk_source() {
   verify_source_package_set "$INSTALLED_MANIFEST" "$INSTALLED_SIGNATURE" "$previous_dir" || return 1
   cp "$INSTALLED_MANIFEST" "$TXN_DIR/rollback/source-manifest.json" &&
     cp "$INSTALLED_SIGNATURE" "$TXN_DIR/rollback/source-manifest.json.sig" &&
+    [ "$(pr_sha256 "$TXN_DIR/rollback/source-manifest.json")" = "$installed_hash" ] &&
+    snapshot_source_rollback_key "$TXN_DIR/rollback/source-manifest.json" \
+      "$TXN_DIR/rollback/source-manifest.json.sig" &&
     printf '%s\n' "$previous_dir" > "$TXN_DIR/rollback/source-known-good-path" || return 1
   J_ROLLBACK_BUNDLE_PATH="$previous_dir"
 }
@@ -2136,7 +2165,7 @@ restore_ipks() {
   [ -s "$manifest" ] || return 1
   source_dir="$(pr_read_first "$TXN_DIR/rollback/source-known-good-path")"
   [ "$source_dir" = "$KNOWN_GOOD/$(pr_sha256 "$manifest")" ] &&
-    verify_source_package_set "$manifest" "$manifest.sig" "$source_dir" || return 1
+    verify_source_package_set "$manifest" "$manifest.sig" "$source_dir" rollback || return 1
   while [ "$index" -lt 16 ]; do
     package="$(pr_json_get "$manifest" "@.packages[$index].name" ".packages[$index].name // empty")"
     [ -n "$package" ] || break
@@ -2155,7 +2184,7 @@ validate_ipk_source() {
   local manifest="$TXN_DIR/rollback/source-manifest.json" source_dir
   source_dir="$(pr_read_first "$TXN_DIR/rollback/source-known-good-path")"
   [ "$source_dir" = "$KNOWN_GOOD/$(pr_sha256 "$manifest")" ] &&
-    verify_source_package_set "$manifest" "$manifest.sig" "$source_dir" || return 1
+    verify_source_package_set "$manifest" "$manifest.sig" "$source_dir" rollback || return 1
   PREMIER_ROUTER_UPDATE_LIB="$LIB" \
   PREMIER_ROUTER_ROOT="$ROOT_PREFIX" \
   PREMIER_ROUTER_OPKG_BIN="$OPKG_BIN" \

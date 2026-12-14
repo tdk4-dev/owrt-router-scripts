@@ -18,6 +18,9 @@ AUTO_POOL_FILE="${VPN_UI_AUTO_POOL_FILE:-${ROOT_PREFIX}/etc/xray/vpn-ui-auto-poo
 RUNTIME_DIR="${ROOT_PREFIX}/var/run/premier-router-vpn-ui"
 AUTO_STATE="${VPN_UI_AUTO_STATE:-$RUNTIME_DIR/auto-state}"
 AUTO_HEALTH_POLICY="${VPN_UI_AUTO_HEALTH_POLICY:-${ROOT_PREFIX}/etc/premier-router/vpn-health-target}"
+AUTO_HEALTH_ALTERNATE="${VPN_UI_AUTO_HEALTH_ALTERNATE:-$AUTO_HEALTH_POLICY.alternate}"
+AUTO_ELIGIBLE="${VPN_UI_AUTO_ELIGIBLE:-${ROOT_PREFIX}/etc/premier-router/vpn-failover-eligible}"
+AUTO_LAST_SWITCH="${VPN_UI_AUTO_LAST_SWITCH:-${ROOT_PREFIX}/etc/premier-router/vpn-failover-last-switch}"
 PING_DIR="${VPN_UI_PING_DIR:-$RUNTIME_DIR/https-latency}"
 RUNTIME_WORK="${TMPDIR:-/tmp}"
 VERSION_FILE="${VPN_UI_VERSION_FILE:-${ROOT_PREFIX}/usr/share/vpn-ui/version}"
@@ -3707,13 +3710,18 @@ probe_profile_https() (
 
   valid_profile_transport && valid_port "$P_PORT" || exit 1
   [ -z "$P_CERT_PIN" ] || xray_supports_certificate_pin || exit 1
-  detect_xray_paths >/dev/null
+  detect_xray_paths >/dev/null || exit 1
   IFS= read -r password < /proc/sys/kernel/random/uuid || exit 1
   port=$((40000 + 0x${password%%-*} % 20000))
   address="$(printf '0100007F:%04X' "$port")"
   trap '
     if [ -n "$watchdog" ]; then kill "$watchdog" 2>/dev/null; wait "$watchdog" 2>/dev/null; fi
-    if [ -n "$pid" ]; then kill -KILL "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; fi
+  if [ -n "$pid" ]; then
+      if [ -n "$start_id" ] && [ "$(overlay_process_start_id "$pid")" = "$start_id" ]; then
+        kill -KILL "$pid" 2>/dev/null
+      fi
+      wait "$pid" 2>/dev/null
+    fi
     rm -f "$body" "$RUNTIME_WORK/profile.json"
   ' EXIT
   trap 'exit 1' HUP INT TERM
@@ -3785,24 +3793,56 @@ with_profile_health_proxy() {
   probe_profile_https health
 }
 
-load_health_policy() {
-  local extra
-  [ -f "$AUTO_HEALTH_POLICY" ] && [ ! -L "$AUTO_HEALTH_POLICY" ] || return 1
-  IFS=' ' read -r HEALTH_URL HEALTH_BYTES HEALTH_SHA256 extra < "$AUTO_HEALTH_POLICY" || return 1
+read_health_target() {
+  local file="$1" extra
+  [ -f "$file" ] && [ ! -L "$file" ] || return 1
+  IFS=' ' read -r HEALTH_URL HEALTH_BYTES HEALTH_SHA256 extra < "$file" || return 1
   [ -z "$extra" ] && [ "$HEALTH_BYTES" = 262144 ] || return 1
   printf '%s\n' "$HEALTH_URL" | LC_ALL=C grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]+$' &&
     printf '%s\n' "$HEALTH_SHA256" | grep -Eq '^[a-f0-9]{64}$'
 }
 
+load_health_policy() {
+  local primary alternate
+  read_health_target "$AUTO_HEALTH_ALTERNATE" || return 1
+  alternate="${HEALTH_URL#https://}"
+  alternate="${alternate%%/*}"
+  read_health_target "$AUTO_HEALTH_POLICY" || return 1
+  primary="${HEALTH_URL#https://}"
+  primary="${primary%%/*}"
+  [ "$(printf '%s' "${primary%%:*}" | tr '[:upper:]' '[:lower:]')" != \
+    "$(printf '%s' "${alternate%%:*}" | tr '[:upper:]' '[:lower:]')" ]
+}
+
 health_response() {
   local proxy="$1" password="$2" body="$3" status digest
+  set --
+  [ -z "$password" ] || set -- --proxy-user "probe:$password"
   status="$(LC_ALL=C curl -q -4 -fsS --proto '=https' --noproxy '' \
     --connect-timeout 4 --max-time 8 --max-filesize "$HEALTH_BYTES" \
-    --proxy "$proxy" --proxy-user "probe:$password" \
-    -o "$body" -w '%{http_code}' "$HEALTH_URL" 2>/dev/null)" || return 1
+    --proxy "$proxy" "$@" -o "$body" -w '%{http_code}' "$HEALTH_URL" 2>/dev/null)" || return 1
   [ "$status" = 200 ] && [ "$(wc -c < "$body" | tr -d ' ')" = "$HEALTH_BYTES" ] || return 1
   digest="$(sha256sum "$body")" || return 1
   [ "${digest%% *}" = "$HEALTH_SHA256" ]
+}
+
+active_profile_health() (
+  for target in "$AUTO_HEALTH_POLICY" "$AUTO_HEALTH_ALTERNATE"; do
+    read_health_target "$target" || exit 1
+    health_response socks5h://127.0.0.1:11808 '' "$RUNTIME_WORK/active-health.body" && exit 0
+  done
+  exit 1
+)
+
+auto_profile_country() {
+  local id="$1" config="$PROFILE_DIR/$1.conf" digest
+  valid_config_id "$id" && [ -f "$config" ] && [ ! -L "$config" ] &&
+    [ -f "$AUTO_ELIGIBLE" ] && [ ! -L "$AUTO_ELIGIBLE" ] || return 1
+  digest="$(sha256sum "$config")" || return 1
+  awk -v id="$id" -v hash="${digest%% *}" '
+    $1 == id { count++; if (NF == 3 && $2 ~ /^[A-Z][A-Z]$/ && $3 == hash) country=$2 }
+    END { if (count != 1 || country == "") exit 1; print country }
+  ' "$AUTO_ELIGIBLE"
 }
 
 profile_ping_cached() {
@@ -3846,7 +3886,14 @@ load_auto_config() {
   AUTO_PERIODIC="0"
   AUTO_PERIODIC_HOURS="12"
   AUTO_FAILURE_LIMIT="3"
-  [ -f "$AUTO_CONFIG" ] && . "$AUTO_CONFIG"
+  AUTO_CROSS_COUNTRY="0"
+  [ ! -L "$AUTO_CONFIG" ] && [ -f "$AUTO_CONFIG" ] && . "$AUTO_CONFIG"
+  case "$AUTO_FAILURE_LIMIT" in 2|3) ;; *) AUTO_FAILURE_LIMIT=3 ;; esac
+  case "$AUTO_CROSS_COUNTRY" in 1) ;; *) AUTO_CROSS_COUNTRY=0 ;; esac
+  if ! printf '%s\n' "$AUTO_PERIODIC_HOURS" | grep -Eq '^[1-9][0-9]{0,2}$' ||
+    [ "$AUTO_PERIODIC_HOURS" -lt 6 ] || [ "$AUTO_PERIODIC_HOURS" -gt 168 ]; then
+    AUTO_PERIODIC_HOURS=12
+  fi
 }
 
 auto_json() {
@@ -4695,7 +4742,7 @@ cmd_auto_config() {
 
   printf '%s\n' "$pool_text" | awk 'NF && !seen[$0]++ { print }' > "$tmp"
   while IFS= read -r id || [ -n "$id" ]; do
-    [ -f "$PROFILE_DIR/$id.conf" ] || {
+    valid_config_id "$id" && [ -f "$PROFILE_DIR/$id.conf" ] && [ ! -L "$PROFILE_DIR/$id.conf" ] || {
       rm -f "$tmp"
       die_json "auto-switch pool contains an unknown profile"
     }
@@ -4708,20 +4755,19 @@ cmd_auto_config() {
     }
   fi
 
+  load_auto_config
   expected_pool_hash="$(sha256sum "$tmp" | awk '{print $1}')"
   cat > "$config_tmp" <<EOF
 AUTO_FAILOVER='$failover'
 AUTO_PERIODIC='$periodic'
 AUTO_PERIODIC_HOURS='$hours'
-AUTO_FAILURE_LIMIT='3'
+AUTO_FAILURE_LIMIT='$AUTO_FAILURE_LIMIT'
+AUTO_CROSS_COUNTRY='$AUTO_CROSS_COUNTRY'
 EOF
   chmod 600 "$config_tmp" || die_json "automatic-switch configuration commit failed"
   mv "$config_tmp" "$AUTO_CONFIG" || die_json "automatic-switch configuration commit failed"
   mv "$tmp" "$AUTO_POOL_FILE" || die_json "automatic-switch pool commit failed"
   chmod 600 "$AUTO_CONFIG" "$AUTO_POOL_FILE" || die_json "automatic-switch file permissions failed"
-  [ ! -L "$RUNTIME_DIR/auto-tick.lock" ] || exit 0
-  exec 8>"$RUNTIME_DIR/auto-tick.lock"
-  flock -n 8 || exit 0
   load_auto_config
   [ "$AUTO_FAILOVER" = "$failover" ] && [ "$AUTO_PERIODIC" = "$periodic" ] &&
     [ "$AUTO_PERIODIC_HOURS" = "$hours" ] &&
@@ -4731,33 +4777,33 @@ EOF
 }
 
 best_pool_profile() {
-  local exclude="${1:-}"
-  local id f probe numeric best_id="" best_ms=""
+  local exclude="$1" country="$2" first_only="$3" deadline="$4"
+  local id candidate_country
+  [ -f "$AUTO_POOL_FILE" ] && [ ! -L "$AUTO_POOL_FILE" ] || return 1
   while IFS= read -r id || [ -n "$id" ]; do
-    valid_config_id "$id" || continue
-    [ "$id" = "$exclude" ] && continue
-    f="$PROFILE_DIR/$id.conf"
-    load_profile_file "$f" || continue
-    probe="$(tcp_probe_ms "$P_HOST" "$P_PORT")"
-    numeric="$(ping_numeric "$probe")"
-    [ -n "$numeric" ] || continue
-    if { [ -z "$best_ms" ] || [ "$numeric" -lt "$best_ms" ]; } && with_profile_health_proxy; then
-      best_id="$id"
-      best_ms="$numeric"
+    [ "$(date +%s)" -lt "$deadline" ] || return 1
+    candidate_country="$(auto_profile_country "$id")" || continue
+    [ "$candidate_country" = "$country" ] || [ "$AUTO_CROSS_COUNTRY" = 1 ] || continue
+    if [ "$id" = "$exclude" ]; then
+      [ "$first_only" = false ] || return 1
+      continue
     fi
+    if load_profile_file "$PROFILE_DIR/$id.conf" && with_profile_health_proxy; then
+      printf '%s\n' "$id"
+      return 0
+    fi
+    [ "$first_only" = false ] || return 1
   done < "$AUTO_POOL_FILE"
-  printf '%s %s\n' "$best_id" "$best_ms"
+  return 1
 }
 
 read_auto_state() {
-  local state
+  local selected="$1" id count extra
   fail_count=0
-  last_optimize=0
   [ -f "$AUTO_STATE" ] && [ ! -L "$AUTO_STATE" ] || return 0
-  IFS= read -r state < "$AUTO_STATE" || return 0
-  printf '%s\n' "$state" | grep -Eq '^(0|[1-9][0-9]{0,2}) (0|[1-9][0-9]{0,9})$' || return 0
-  fail_count="${state%% *}"
-  last_optimize="${state#* }"
+  IFS=' ' read -r id count extra < "$AUTO_STATE" || return 0
+  [ "$id" = "$selected" ] && [ -z "$extra" ] || return 0
+  case "$count" in 0|1|2|3) fail_count="$count" ;; esac
 }
 
 write_auto_state() {
@@ -4770,83 +4816,77 @@ write_auto_state() {
   fi
 }
 
-cmd_auto_tick() {
-  local selected selected_file probe current_ms now fail_count last_optimize
-  local best_id best_ms due threshold
+auto_last_switch() {
+  local stamp
+  [ -f "$AUTO_LAST_SWITCH" ] && [ ! -L "$AUTO_LAST_SWITCH" ] || return 1
+  IFS= read -r stamp < "$AUTO_LAST_SWITCH" || return 1
+  printf '%s\n' "$stamp" | grep -E '^[0-9]{1,10}$'
+}
 
-  update_mutation_status || exit 0
-  reconcile_install_guard || exit 0
-  [ "$UPDATE_MUTATIONS_ALLOWED" = true ] || exit 0
+auto_switch() {
+  local from="$1" to="$2" stamp tmp
+  [ "$(cat "$SELECTED_FILE" 2>/dev/null)" = "$from" ] || return 1
+  [ ! -L "$AUTO_LAST_SWITCH" ] && [ ! -d "$AUTO_LAST_SWITCH" ] || return 1
+  stamp="$(date +%s)" || return 1
+  tmp="$(mktemp "$AUTO_LAST_SWITCH.XXXXXX")" || return 1
+  if ! printf '%s\n' "$stamp" > "$tmp" || ! mv -f "$tmp" "$AUTO_LAST_SWITCH"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if adoption_state_load; then
+    apply_adopted_rules "$DOMAINS_FILE" "$IPS_FILE" "$to" || return 1
+    if ! active_profile_health; then
+      apply_adopted_rules "$DOMAINS_FILE" "$IPS_FILE" "$from" || return 1
+      return 1
+    fi
+  else
+    render_and_apply "$to" "$DOMAINS_FILE" "$IPS_FILE" 0 || return 1
+    if ! active_profile_health; then
+      render_and_apply "$from" "$DOMAINS_FILE" "$IPS_FILE" 0 || return 1
+      return 1
+    fi
+  fi
+  write_auto_state "$to" 0
+}
+
+cmd_auto_tick() {
+  local selected country best_id last now fail_count first_only=false
+  load_auto_config
+  [ "$AUTO_FAILOVER" = 1 ] || [ "$AUTO_PERIODIC" = 1 ] || return 0
+  load_health_policy || return 0
+  update_mutation_status && [ "$UPDATE_MUTATIONS_ALLOWED" = true ] || return 0
   if adoption_state_load; then
     require_adopted_ownership
   elif ! discover_active_xray_config || [ "$ACTIVE_XRAY_CONFIG" != "$NATIVE_XRAY_CONFIG" ]; then
-    exit 0
+    return 0
   fi
+  service_enabled xray-transparent && transparent_running || return 0
+  selected="$(cat "$SELECTED_FILE" 2>/dev/null)" || return 0
+  country="$(auto_profile_country "$selected")" || return 0
+  [ "$(ip -4 route show default 2>/dev/null | wc -l)" -gt 0 ] || return 0
   init_state
-  runtime_memory_maintenance
-  load_auto_config
-  [ "$AUTO_FAILOVER" = "1" ] || [ "$AUTO_PERIODIC" = "1" ] || exit 0
-  load_health_policy || exit 0
-  selected="$(cat "$SELECTED_FILE" 2>/dev/null || true)"
-  valid_config_id "$selected" || exit 0
-  selected_file="$PROFILE_DIR/$selected.conf"
-  [ -f "$selected_file" ] && [ ! -L "$selected_file" ] || exit 0
-
-  read_auto_state
   now="$(date +%s)"
-
-  load_profile_file "$selected_file" || return 1
-  probe="$(tcp_probe_ms "$P_HOST" "$P_PORT")"
-  current_ms="$(ping_numeric "$probe")"
-  if [ -n "$current_ms" ] && ! with_profile_health_proxy; then
-    current_ms=""
-  fi
-
-  if [ "$AUTO_FAILOVER" = "1" ]; then
-    if [ -z "$current_ms" ]; then
-      if [ "$fail_count" -lt "${AUTO_FAILURE_LIMIT:-3}" ]; then
-        fail_count=$((fail_count + 1))
-      fi
-      if [ "$fail_count" -ge "${AUTO_FAILURE_LIMIT:-3}" ]; then
-        read -r best_id best_ms <<EOF
-$(best_pool_profile "$selected")
-EOF
-        if [ -n "$best_id" ]; then
-          [ "$(cat "$SELECTED_FILE" 2>/dev/null || true)" = "$selected" ] || exit 0
-          if adoption_state_load; then
-            apply_adopted_rules "$DOMAINS_FILE" "$IPS_FILE" "$best_id" || return 1
-          else
-            render_and_apply "$best_id" "$DOMAINS_FILE" "$IPS_FILE" "0" || return 1
-          fi
-          write_auto_state 0 "$now"
-          return
-        fi
-      fi
-    else
-      fail_count=0
+  read_auto_state "$selected"
+  if active_profile_health; then
+    write_auto_state "$selected" 0 || return 1
+    [ "$AUTO_PERIODIC" = 1 ] || return 0
+    last="$(auto_last_switch)" || last=0
+    [ "$now" -ge "$((last + AUTO_PERIODIC_HOURS * 3600))" ] || return 0
+    first_only=true
+  else
+    [ "$AUTO_FAILOVER" = 1 ] || return 0
+    if [ "$fail_count" -lt "$AUTO_FAILURE_LIMIT" ]; then
+      fail_count=$((fail_count + 1))
     fi
+    write_auto_state "$selected" "$fail_count" || return 1
+    [ "$fail_count" -ge "$AUTO_FAILURE_LIMIT" ] || return 0
+    last="$(auto_last_switch)" || last=0
+    [ "$now" -ge "$((last + 120))" ] || return 0
   fi
-
-  due=$((last_optimize + AUTO_PERIODIC_HOURS * 3600))
-  if [ "$AUTO_PERIODIC" = "1" ] && [ "$now" -ge "$due" ] && [ -n "$current_ms" ]; then
-    read -r best_id best_ms <<EOF
-$(best_pool_profile "$selected")
-EOF
-    if [ -n "$best_id" ] && [ -n "$best_ms" ]; then
-      threshold=$((current_ms * 65 / 100))
-      if [ "$best_ms" -le "$threshold" ] && [ $((current_ms - best_ms)) -ge 30 ]; then
-        [ "$(cat "$SELECTED_FILE" 2>/dev/null || true)" = "$selected" ] || exit 0
-        if adoption_state_load; then
-          apply_adopted_rules "$DOMAINS_FILE" "$IPS_FILE" "$best_id" || return 1
-        else
-          render_and_apply "$best_id" "$DOMAINS_FILE" "$IPS_FILE" "0" || return 1
-        fi
-      fi
-    fi
-    last_optimize="$now"
-  fi
-
-  write_auto_state "$fail_count" "$last_optimize"
+  # The native renderer and probe sandbox remain shared with the existing Panel.
+  read_health_target "$AUTO_HEALTH_POLICY" || return 0
+  best_id="$(best_pool_profile "$selected" "$country" "$first_only" "$((now + 30))")" || return 0
+  auto_switch "$selected" "$best_id"
 }
 
 cmd_tailscale_up() {

@@ -12,6 +12,7 @@ mkdir -p "$PROFILE_DIR" "$RUNTIME_DIR" "$(dirname "$AUTO_HEALTH_POLICY")"
 dd if=/dev/zero of="$TMP_ROOT/expected" bs=1024 count=256 2>/dev/null
 digest="$(sha256sum "$TMP_ROOT/expected" | awk '{print $1}')"
 printf '%s 262144 %s\n' 'https://fixture.example/health' "$digest" > "$AUTO_HEALTH_POLICY"
+printf '%s 262144 %s\n' 'https://other.example/health' "$digest" > "$AUTO_HEALTH_ALTERNATE"
 load_health_policy
 [ "$HEALTH_BYTES" = 262144 ]
 
@@ -43,44 +44,64 @@ for FIXTURE in timeout truncated wrong_body redirect; do
   ! health_response socks5h://127.0.0.1:54321 fixture "$TMP_ROOT/body"
 done
 
-# Make the entry point run its normal minute-tick decision logic. This model
-# keeps TCP open on both profiles and makes only the selected data path hang.
+# Exercise the real decision function with mocked transport and native apply.
 update_mutation_status() { UPDATE_MUTATIONS_ALLOWED=true; }
 adoption_state_load() { return 1; }
 discover_active_xray_config() { ACTIVE_XRAY_CONFIG="$NATIVE_XRAY_CONFIG"; }
+service_enabled() { :; }
+transparent_running() { :; }
+ip() { printf 'default via 192.0.2.1\n'; }
 init_state() { :; }
-runtime_memory_maintenance() { :; }
-tcp_probe_ms() { printf '25 ms\n'; }
-load_profile_file() { P_HOST=shared-first-hop.test; P_PORT=443; profile="${1##*/}"; }
-with_profile_health_proxy() { [ "$profile" = 'backup.conf' ] && [ "$backup_healthy" = true ]; }
+load_profile_file() { profile="${1##*/}"; }
+active_profile_health() {
+  case "$(cat "$SELECTED_FILE")" in primary) [ "$primary_healthy" = true ];; backup) [ "$backup_healthy" = true ];; esac
+}
+with_profile_health_proxy() { [ "$profile" = backup.conf ] && [ "$backup_healthy" = true ]; }
 render_and_apply() {
   printf '%s\n' "$1" >> "$TMP_ROOT/switches"
   printf '%s\n' "$1" > "$SELECTED_FILE"
 }
-printf '%s\n' primary backup > "$AUTO_POOL_FILE"
-: > "$PROFILE_DIR/primary.conf"
-: > "$PROFILE_DIR/backup.conf"
+printf '%s\n' foreign primary backup > "$AUTO_POOL_FILE"
+for id in primary backup foreign; do printf '%s\n' "$id" > "$PROFILE_DIR/$id.conf"; done
+for pair in 'primary LT' 'backup LT' 'foreign FI'; do
+  set -- $pair
+  sum="$(sha256sum "$PROFILE_DIR/$1.conf" | awk '{print $1}')"
+  printf '%s %s %s\n' "$1" "$2" "$sum"
+done > "$AUTO_ELIGIBLE"
 printf '%s\n' primary > "$SELECTED_FILE"
 cat > "$AUTO_CONFIG" <<'CONF'
 AUTO_FAILOVER=1
 AUTO_PERIODIC=0
-AUTO_FAILURE_LIMIT=3
+AUTO_FAILURE_LIMIT=2
 CONF
 
+# Multiple failures with no validated eligible reserve give no switch.
+primary_healthy=false
 backup_healthy=false
 for tick in 1 2 3; do (cmd_auto_tick); done
 [ "$(cat "$SELECTED_FILE")" = primary ]
 [ ! -e "$TMP_ROOT/switches" ]
-read_auto_state
-[ "$fail_count" = 3 ]
+read_auto_state primary
+[ "$fail_count" = 2 ]
+
+# Refreshed bytes cannot silently enter the allowlisted pool.
+cp "$PROFILE_DIR/backup.conf" "$TMP_ROOT/backup.orig"
+printf 'changed\n' >> "$PROFILE_DIR/backup.conf"
 backup_healthy=true
+(cmd_auto_tick)
+[ "$(cat "$SELECTED_FILE")" = primary ]
+cp "$TMP_ROOT/backup.orig" "$PROFILE_DIR/backup.conf"
 (cmd_auto_tick)
 [ "$(cat "$SELECTED_FILE")" = backup ]
 [ "$(cat "$TMP_ROOT/switches")" = backup ]
-for tick in 1 2 3 4; do (cmd_auto_tick); done
-[ "$(wc -l < "$TMP_ROOT/switches" | tr -d ' ')" = 1 ]
-read_auto_state
-[ "$fail_count" = 0 ]
-[ ! -e "$PING_DIR/primary" ] && [ ! -e "$PING_DIR/backup" ]
+[ -s "$AUTO_LAST_SWITCH" ]
 
-printf '%s\n' 'Failover requires a complete pinned HTTPS response and a proven reserve'
+# A healthy path stays selected. A lone endpoint outage uses the other origin.
+for tick in 1 2; do (cmd_auto_tick); done
+[ "$(wc -l < "$TMP_ROOT/switches" | tr -d ' ')" = 1 ]
+( health_response() { case "$HEALTH_URL" in https://other.example/*) return 0;; *) return 1;; esac; }
+  unset -f active_profile_health
+  . "$ROOT/luci-vpn-ui/files/usr/sbin/vpn-ui"
+  health_response() { case "$HEALTH_URL" in https://other.example/*) return 0;; *) return 1;; esac; }
+  active_profile_health )
+printf '%s\n' 'Verified payload, independent health fallback, bounded failover and hash-bound reserve'
