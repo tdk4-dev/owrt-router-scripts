@@ -46,14 +46,25 @@ case "$*" in
     [ -f "$table" ] && printf '%s\n' \
       'ip saddr @vpn_ui_device_bypass4 accept' \
       'meta l4proto tcp tproxy to :12345' \
-      'meta l4proto udp tproxy to :12345' ;;
+      'meta l4proto udp tproxy to :12345'
+    if [ -f "$VPN_UI_TEST_KERNEL_STATE/miss-guard" ]; then
+      printf '%s\n' 'ip protocol { tcp, udp } counter drop comment "premier-tproxy-miss"'
+    fi
+    [ -f "$table" ] ;;
+  'add rule inet xray_transparent tproxy_prerouting '*'"premier-tproxy-miss"')
+    [ -f "$VPN_UI_TEST_KERNEL_STATE/interception" ] || exit 1
+    [ "${VPN_UI_TEST_MISS_GUARD_FAIL:-0}" != 1 ] || exit 1
+    : > "$VPN_UI_TEST_KERNEL_STATE/miss-guard" ;;
+  'add rule inet xray_transparent tproxy_prerouting '*udp*'tproxy ip to :12345'*)
+    : > "$VPN_UI_TEST_KERNEL_STATE/interception" ;;
   'list table inet premier_xray_restart') [ -f "$VPN_UI_TEST_KERNEL_STATE/guard" ] ;;
   'delete table inet premier_xray_restart') rm "$VPN_UI_TEST_KERNEL_STATE/guard" ;;
   'delete table inet xray_transparent')
     if [ "${VPN_UI_TEST_GUARDED_RESTART:-0}" = 1 ] && [ ! -f "$VPN_UI_TEST_KERNEL_STATE/guard" ]; then
       : > "$VPN_UI_TEST_KERNEL_STATE/unguarded"
     fi
-    rm -f "$table" "$VPN_UI_TEST_KERNEL_STATE/members" "$VPN_UI_TEST_KERNEL_STATE/merge" ;;
+    rm -f "$table" "$VPN_UI_TEST_KERNEL_STATE/members" "$VPN_UI_TEST_KERNEL_STATE/merge" \
+      "$VPN_UI_TEST_KERNEL_STATE/miss-guard" "$VPN_UI_TEST_KERNEL_STATE/interception" ;;
   'add table inet xray_transparent') : > "$table" ;;
   *)
     [ -f "$table" ] || exit 1
@@ -105,6 +116,11 @@ running
 [ -f "$TMP_ROOT/state/merge" ]
 [ -f "$TMP_ROOT/state/rule" ]
 [ -f "$TMP_ROOT/state/route" ]
+[ -f "$TMP_ROOT/state/miss-guard" ]
+rm "$TMP_ROOT/state/miss-guard"
+if running; then exit 1; fi
+restart
+running
 grep -Fqx 192.0.2.25 "$TMP_ROOT/state/members"
 export VPN_UI_TEST_GUARDED_RESTART=1
 restart
@@ -135,6 +151,14 @@ fi
 [ ! -e "$TMP_ROOT/state/table" ]
 [ ! -e "$TMP_ROOT/state/rule" ]
 [ ! -e "$TMP_ROOT/state/route" ]
+
+# Failure to load the listener-miss rule prevents a successful start.
+unset VPN_UI_TEST_NFT_FAIL_ON
+VPN_UI_TEST_MISS_GUARD_FAIL=1
+export VPN_UI_TEST_MISS_GUARD_FAIL
+if start; then exit 1; fi
+[ ! -e "$TMP_ROOT/state/table" ]
+unset VPN_UI_TEST_MISS_GUARD_FAIL
 
 # A failed population is a failed start, with the partial routing table removed.
 unset VPN_UI_TEST_NFT_FAIL_ON

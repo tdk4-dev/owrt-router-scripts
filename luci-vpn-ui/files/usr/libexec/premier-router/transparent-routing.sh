@@ -1,5 +1,16 @@
 #!/bin/sh
 # Lifecycle guard for retained legacy xray-transparent conffiles.
+# nft's tproxy statement falls through when there is no listening socket.
+# Place the drop after the TProxy attempts and their existing exemptions.
+vpn_ui_guard_tproxy_miss() {
+  local chain
+  chain="$(nft list chain inet xray_transparent tproxy_prerouting 2>/dev/null)" || return 1
+  printf '%s\n' "$chain" | grep -q 'drop comment "premier-tproxy-miss"' && return 0
+  nft add rule inet xray_transparent tproxy_prerouting \
+    iifname '{ "br-lan", "tailscale0" }' ip protocol '{ tcp, udp }' \
+    counter drop comment '"premier-tproxy-miss"'
+}
+
 vpn_ui_transparent_running() {
   nft list table inet xray_transparent >/dev/null 2>&1 &&
     nft list set inet xray_transparent bypass4 >/dev/null 2>&1 &&
@@ -10,6 +21,8 @@ vpn_ui_transparent_running() {
       grep -q 'ip saddr @vpn_ui_device_bypass4' &&
     [ "$(nft list chain inet xray_transparent tproxy_prerouting 2>/dev/null |
       grep -c "tproxy.*:${XRAY_PORT:-12345}")" -ge 2 ] &&
+    nft list chain inet xray_transparent tproxy_prerouting 2>/dev/null |
+      grep -q 'drop comment "premier-tproxy-miss"' &&
     ip -4 rule show 2>/dev/null | grep -Eq 'fwmark (0x0*1|1)(/0xffffffff)? .*lookup 100' &&
     ip -4 route show table 100 2>/dev/null |
       grep -Eq '^local (default|0\.0\.0\.0/0) dev lo( |$)'
@@ -17,6 +30,7 @@ vpn_ui_transparent_running() {
 
 vpn_ui_start_legacy() {
   if vpn_ui_legacy_start "$@" &&
+    vpn_ui_guard_tproxy_miss &&
     "${VPN_UI_ROOT_PREFIX:-}/usr/sbin/vpn-ui" device-bypass-sync &&
     vpn_ui_transparent_running; then
     return 0
