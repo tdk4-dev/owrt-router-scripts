@@ -3,7 +3,7 @@ set -eu
 # Payload directory modes must not inherit the operator’s private umask.
 umask 022
 export COPYFILE_DISABLE=1
-out=$PWD/premier-split-stage_1-10_all.ipk
+out=$PWD/premier-split-stage_1-11_all.ipk
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/data/usr/lib/premier-split" "$work/control"
@@ -14,7 +14,7 @@ cp recovery.init "$work/data/etc/init.d/premier-split-recovery"
 chmod 755 "$work/data/usr/lib/premier-split/sync" "$work/data/usr/lib/premier-split/watchdog" "$work/data/usr/lib/premier-split/guard-sync" "$work/data/etc/init.d/premier-split-recovery"
 cat >"$work/control/control" <<END
 Package: premier-split-stage
-Version: 1-10
+Version: 1-11
 Architecture: all
 Maintainer: Premier
 Depends: flock, coreutils-timeout, usign, ucode, ucode-mod-fs, jsonfilter

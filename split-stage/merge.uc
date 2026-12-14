@@ -40,5 +40,4 @@ for (let field in ['domain', 'ip']) {
     push(routes, rule);
 }
 push(routes, last);
-config.routing.domainStrategy = 'IPOnDemand';
 printf('%J\n', config);
