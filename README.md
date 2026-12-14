@@ -224,3 +224,5 @@ private domains, customer data или локальные адреса устро
 Публикация тега, GitHub Release или release asset всегда требует отдельной
 явной авторизации. Изменение версии или README само по себе такой авторизацией
 не является.
+
+See the [manual split routing bench](split-stage/README.md) for the separate spare-only staging package.

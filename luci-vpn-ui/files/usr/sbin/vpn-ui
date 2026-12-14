@@ -3412,7 +3412,40 @@ prerouting_chains() {
     sort -u
 }
 
+split_guard_present() {
+  nft list set inet premier_split_guard device_bypass4 2>/dev/null |
+    grep -Eq '^[[:space:]]*set device_bypass4[[:space:]]*\{'
+}
+
+split_guard_sync() {
+  local helper="${ROOT_PREFIX}/usr/lib/premier-split/guard-sync"
+  split_guard_present || return 0
+  [ -x "$helper" ] || return 1
+  "$helper" "$DEVICE_BYPASS_FILE" "$DHCP_LEASES_FILE" "${1:-populate}"
+}
+
+with_split_guard_lock() (
+  mkdir -p "${ROOT_PREFIX}/var/run" || exit 1
+  exec 9>"${ROOT_PREFIX}/var/run/premier-split-device.lock" || exit 1
+  flock -x 9 || exit 1
+  "$@"
+)
+
+sync_split_guard_and_tproxy() {
+  split_guard_sync clear &&
+    ensure_tproxy_device_bypass_nft &&
+    split_guard_sync
+}
+
 ensure_device_bypass_nft() {
+  if split_guard_present; then
+    with_split_guard_lock sync_split_guard_and_tproxy
+  else
+    ensure_tproxy_device_bypass_nft
+  fi
+}
+
+ensure_tproxy_device_bypass_nft() {
   local chains chain expiry mac ip host rest
 
   nft list table "$NFT_FAMILY" "$NFT_TABLE" >/dev/null 2>&1 || return 0
@@ -3465,6 +3498,14 @@ flush_device_conntrack() {
 }
 
 set_device_bypass() {
+  if split_guard_present; then
+    with_split_guard_lock change_device_bypass "$@"
+  else
+    change_device_bypass "$@"
+  fi
+}
+
+change_device_bypass() {
   local mode="$1"
   local mac="$2"
   local ip="${3:-}"
@@ -3479,6 +3520,7 @@ set_device_bypass() {
     was_absent=true
   fi
 
+  split_guard_sync clear || die_json "could not close staging bypass permissions"
   case "$mode" in
     disable)
       append_disabled_mac "$mac" || failure="could not persist the Device VPN bypass"
@@ -3491,7 +3533,7 @@ set_device_bypass() {
       ;;
   esac
 
-  [ -n "$failure" ] || ensure_device_bypass_nft ||
+  [ -n "$failure" ] || sync_split_guard_and_tproxy ||
     failure="could not apply the Device VPN bypass set"
   if [ -z "$failure" ] && [ -n "$ip" ] && command -v nft >/dev/null 2>&1 &&
     nft list table "$NFT_FAMILY" "$NFT_TABLE" >/dev/null 2>&1; then
@@ -3504,7 +3546,7 @@ set_device_bypass() {
     if [ "$was_absent" = true ]; then rm -f "$DEVICE_BYPASS_FILE"
     else cp -p "$backup" "$DEVICE_BYPASS_FILE" || true; fi
     rm -f "$backup"
-    if ensure_device_bypass_nft; then
+    if sync_split_guard_and_tproxy; then
       die_json "$failure; exact Device VPN pre-state restored"
     fi
     die_json "$failure; Device VPN rollback failed and recovery is required"
@@ -5021,6 +5063,9 @@ case "${1:-status}" in
   device-bypass-sync)
     [ "$#" -eq 1 ] || die_json "device-bypass-sync takes no arguments"
     ensure_device_bypass_nft || exit 1
+    ;;
+  split-guard-capability)
+    printf '%s\n' device-bypass-v1
     ;;
   device)
     [ -n "${2:-}" ] || die_json "device requires enable or disable"

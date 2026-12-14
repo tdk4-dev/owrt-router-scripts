@@ -1,0 +1,64 @@
+#!/bin/sh
+# Invoked by the existing VPN Panel device/DHCP synchronization path.
+set -eu
+policy=$1
+leases=$2
+action=${3:-populate}
+[ "$action" = populate ] || [ "$action" = clear ]
+# Remove stale permissions first. An absent, inconsistent or invalid input
+# leaves the guard closed. The permanent drop is never replaced.
+nft -f - <<'NFT'
+flush set inet premier_split_guard device_bypass4
+flush set inet premier_split_guard wan_path
+NFT
+[ "$action" = populate ] || exit 0
+[ -r "$policy" ] && [ -r "$leases" ] || exit 0
+status=$(ubus call network.interface.wan status)
+[ "$(printf '%s' "$status" | jsonfilter -e '@.up')" = true ] || exit 0
+wan=$(printf '%s' "$status" | jsonfilter -e '@.l3_device')
+case "$wan" in ''|br-lan|lo|*[!a-zA-Z0-9_.-]*) exit 0 ;; esac
+now=$(date +%s)
+umask 077
+snapshot=$(mktemp)
+trap 'rm -f "$snapshot"' EXIT
+awk -v now="$now" '
+function mac_ok(m, a,i) {
+    if (split(m,a,":")!=6) return 0
+    for(i=1;i<=6;i++) if(a[i] !~ /^[0-9a-f][0-9a-f]$/) return 0
+    return 1
+}
+function ip_ok(ip,a,i) {
+    if(split(ip,a,".")!=4) return 0
+    for(i=1;i<=4;i++) if(a[i] !~ /^(0|[1-9][0-9]*)$/ || a[i]+0>255) return 0
+    return a[1]+0>0 && a[1]+0<224 && a[1]+0!=127
+}
+FILENAME==ARGV[1] {
+    mac=tolower($0)
+    if(mac_ok(mac)) allowed[mac]=1
+    next
+}
+{
+    mac=tolower($2); ip=$3
+    if(!mac_ok(mac) || !ip_ok(ip)) next
+    if ($1 !~ /^[0-9]+$/ || ($1!=0 && $1<=now)) next
+    # An infinite lease can make a binding ambiguous, but cannot grant
+    # a timed permission. Conflicting active bindings deny both claimants.
+    if ((ip in owner) && owner[ip]!=mac) bad_ip[ip]=1
+    if ((mac in address) && address[mac]!=ip) bad_mac[mac]=1
+    owner[ip]=mac; address[mac]=ip
+    if (!(ip in expiry) || $1+0<expiry[ip]) expiry[ip]=$1+0
+}
+END {
+    for(ip in owner) {
+        mac=owner[ip]
+        if(allowed[mac] && !bad_ip[ip] && !bad_mac[mac] && expiry[ip]>now) {
+            ttl=expiry[ip]-now
+            if(ttl>86400) ttl=86400
+            printf "add element inet premier_split_guard device_bypass4 { %s . %s timeout %ds }\n", mac,ip,ttl
+        }
+    }
+}' "$policy" "$leases" >"$snapshot"
+{
+    printf 'add element inet premier_split_guard wan_path { "%s" }\n' "$wan"
+    cat "$snapshot"
+} | nft -f -
