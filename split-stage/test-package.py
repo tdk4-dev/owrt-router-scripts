@@ -16,6 +16,11 @@ with tarfile.open(sys.argv[1], "r:gz") as package:
     with tarfile.open(fileobj=package.extractfile("./control.tar.gz"), mode="r:gz") as control:
         assert check(control) == {"./control"}
     with tarfile.open(fileobj=package.extractfile("./data.tar.gz"), mode="r:gz") as data:
+        # opkg can apply modes to existing shared directories. Never restrict
+        # traversal through /, /etc or /usr when installing into a live root.
+        for member in data.getmembers():
+            if member.isdir() and member.mode & 0o7777 != 0o755:
+                raise ValueError(f"Unsafe payload directory mode: {member.name}")
         prefix = "./usr/lib/premier-split/"
         names = ("sync", "transaction.sh", "merge.uc", "guard.nft", "watchdog", "guard-sync")
         assert check(data) == {prefix + name for name in names} | {"./etc/init.d/premier-split-recovery", "./etc/hotplug.d/iface/91-premier-split-bypass"}

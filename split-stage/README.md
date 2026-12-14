@@ -1,6 +1,6 @@
 # Signed policy staging on a dedicated RD23
 
-Use the ustar 1-8 staging IPK. Installation alone leaves recovery disabled.
+Use the ustar 1-9 staging IPK. Installation alone leaves recovery disabled.
 Prepare a read-only baseline capture and independently exercise wired recovery
 before activation. The supervised lab uses br-lan and sends protected forward traffic
 from br-lan to a dedicated drop chain. Management on the router itself uses
@@ -60,3 +60,7 @@ qualified spare. First verify `vpn-ui split-guard-capability` returns
 Restart the staging recovery service after upgrading from 1-6 to install
 the new guard atomically. Do not remove the guard while an activation journal
 exists.
+
+Build 1-9 fixes the directory modes that a private builder umask could write
+into 1-8. Do not install the affected 1-8 archive. Check the stage IPK with
+test-package.py before installation, including the shared root directories.
