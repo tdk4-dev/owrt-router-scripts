@@ -1,6 +1,14 @@
 table inet premier_split_guard {
+    set device_bypass4 {
+        type ether_addr . ipv4_addr
+        flags timeout
+    }
+    set wan_path {
+        type ifname
+    }
     chain forwarding {
         type filter hook forward priority -310; policy accept;
+        iifname "br-lan" oifname @wan_path ether saddr . ip saddr @device_bypass4 counter return
         iifname "br-lan" counter drop
     }
 }

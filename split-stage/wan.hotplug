@@ -1,0 +1,8 @@
+#!/bin/sh
+[ "${INTERFACE:-}" = wan ] && [ -f /etc/premier-split/armed ] || exit 0
+case "${ACTION:-}" in
+    ifup|ifupdate|ifdown)
+        /usr/sbin/vpn-ui device-bypass-sync >/dev/null 2>&1 ||
+            logger -t premier-split 'Guard WAN reconciliation failed'
+        ;;
+esac
