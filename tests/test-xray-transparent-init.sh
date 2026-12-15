@@ -17,6 +17,11 @@ case "$*" in
   '-f -')
     batch="$(cat)"
     case "$batch" in
+      *'add table inet premier_ipv6_guard'*)
+        printf '%s\n' "$batch" | grep -Fq 'hook forward priority -300' || exit 1
+        printf '%s\n' "$batch" | grep -Fq 'meta nfproto ipv6 iifname { "br-lan", "tailscale0" } counter drop' || exit 1
+        [ "${VPN_UI_TEST_IPV6_GUARD_FAIL:-0}" != 1 ] || exit 1
+        : > "$VPN_UI_TEST_KERNEL_STATE/ipv6-guard"; exit 0 ;;
       *'add table inet premier_xray_restart'*)
         printf '%s\n' "$batch" | grep -Fq 'hook forward priority -300' || exit 1
         printf '%s\n' "$batch" | grep -Fq 'meta nfproto ipv4 iifname { "br-lan", "tailscale0" } counter drop' || exit 1
@@ -57,6 +62,10 @@ case "$*" in
     : > "$VPN_UI_TEST_KERNEL_STATE/miss-guard" ;;
   'add rule inet xray_transparent tproxy_prerouting '*udp*'tproxy ip to :12345'*)
     : > "$VPN_UI_TEST_KERNEL_STATE/interception" ;;
+  'list chain inet premier_ipv6_guard protected_forward')
+    [ -f "$VPN_UI_TEST_KERNEL_STATE/ipv6-guard" ] &&
+      printf '%s\n' 'meta nfproto ipv6 counter drop comment "premier-ipv6-fail-closed"' ;;
+  'list table inet premier_ipv6_guard') [ -f "$VPN_UI_TEST_KERNEL_STATE/ipv6-guard" ] ;;
   'list table inet premier_xray_restart') [ -f "$VPN_UI_TEST_KERNEL_STATE/guard" ] ;;
   'delete table inet premier_xray_restart') rm "$VPN_UI_TEST_KERNEL_STATE/guard" ;;
   'delete table inet xray_transparent')
@@ -110,8 +119,14 @@ FIN0_IP=192.168.1.2
 
 grep -Fq 'EXTRA_COMMANDS="running"' "$INIT"
 grep -Fq 'running Check whether complete transparent-proxy kernel state is present' "$INIT"
+VPN_UI_TEST_IPV6_GUARD_FAIL=1
+export VPN_UI_TEST_IPV6_GUARD_FAIL
+if start; then exit 1; fi
+[ ! -e "$TMP_ROOT/state/table" ]
+unset VPN_UI_TEST_IPV6_GUARD_FAIL
 start
 running
+[ -f "$TMP_ROOT/state/ipv6-guard" ]
 [ -f "$TMP_ROOT/state/table" ]
 [ -f "$TMP_ROOT/state/merge" ]
 [ -f "$TMP_ROOT/state/rule" ]
@@ -137,6 +152,7 @@ unset VPN_UI_TEST_GUARDED_RESTART
 grep -Fqx 192.0.2.25 "$TMP_ROOT/state/members"
 stop
 ! running
+[ -f "$TMP_ROOT/state/ipv6-guard" ]
 [ ! -e "$TMP_ROOT/state/table" ]
 [ ! -e "$TMP_ROOT/state/rule" ]
 [ ! -e "$TMP_ROOT/state/route" ]

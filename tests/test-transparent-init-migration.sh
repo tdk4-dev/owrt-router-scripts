@@ -60,6 +60,7 @@ chmod 755 "$WORK/usr/sbin/vpn-ui"
 VPN_UI_ROOT_PREFIX="$WORK"
 export VPN_UI_ROOT_PREFIX
 . "$init"
+vpn_ui_guard_ipv6_forward() { :; }
 vpn_ui_guard_tproxy_miss() { :; }
 vpn_ui_transparent_running() {
   [ -f "$WORK/started" ] && [ -f "$WORK/synced" ]

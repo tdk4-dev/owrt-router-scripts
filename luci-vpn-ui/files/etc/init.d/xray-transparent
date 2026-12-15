@@ -49,6 +49,8 @@ stop() {
 start() {
 	local bypass
 
+	( . "${VPN_UI_ROOT_PREFIX:-}/usr/libexec/premier-router/transparent-routing.sh" &&
+		vpn_ui_guard_ipv6_forward ) || return 1
 	stop || return 1
 	ip -4 route add local 0.0.0.0/0 dev lo table "$ROUTE_TABLE" || {
 		stop >/dev/null 2>&1 || true
