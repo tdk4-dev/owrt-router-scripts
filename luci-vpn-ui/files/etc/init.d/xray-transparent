@@ -23,6 +23,8 @@ kernel_state_present() {
 			grep -q "ip saddr @vpn_ui_device_bypass4" &&
 		[ "$(nft list chain inet "$TABLE" tproxy_prerouting 2>/dev/null |
 			grep -c "tproxy.*:$XRAY_PORT")" -ge 2 ] &&
+		nft list chain inet "$TABLE" tproxy_prerouting 2>/dev/null |
+			grep -q 'drop comment "premier-tproxy-miss"' &&
 		ip -4 rule show 2>/dev/null | grep -Eq "fwmark (0x0*1|1)(/0xffffffff)? .*lookup $ROUTE_TABLE" &&
 		ip -4 route show table "$ROUTE_TABLE" 2>/dev/null |
 			grep -Eq '^local (default|0\.0\.0\.0/0) dev lo( |$)'
@@ -47,6 +49,8 @@ stop() {
 start() {
 	local bypass
 
+	( . "${VPN_UI_ROOT_PREFIX:-}/usr/libexec/premier-router/transparent-routing.sh" &&
+		vpn_ui_guard_ipv6_forward ) || return 1
 	stop || return 1
 	ip -4 route add local 0.0.0.0/0 dev lo table "$ROUTE_TABLE" || {
 		stop >/dev/null 2>&1 || true
@@ -83,6 +87,8 @@ start() {
 		return 1
 	}
 
+	( . "${VPN_UI_ROOT_PREFIX:-}/usr/libexec/premier-router/transparent-routing.sh" &&
+		vpn_ui_guard_tproxy_miss ) &&
 	"${VPN_UI_ROOT_PREFIX:-}/usr/sbin/vpn-ui" device-bypass-sync &&
 		kernel_state_present || {
 		stop >/dev/null 2>&1 || true
