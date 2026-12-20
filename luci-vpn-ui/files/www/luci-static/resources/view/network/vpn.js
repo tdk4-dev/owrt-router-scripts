@@ -850,7 +850,11 @@ return view.extend({
 			!(data.ownership || {}).healthy || (data.ownership || {}).mutations_allowed === false) || null;
 		return E('div', { 'class': 'cbi-section' }, [
 			E('h3', {}, _('Automatic server switching')),
-			E('div', { 'class': 'vpn-muted vpn-section-note' }, _('Select eligible profiles in the Auto column above. Failover requires three failed one-minute TCP checks. Periodic optimization switches only for a substantial latency improvement.')),
+			E('div', { 'class': 'vpn-muted vpn-section-note' }, _('Failover checks the VPN with two HTTPS origins. A local DNS failure alone does not trigger a switch.')),
+			auto.path ? E('div', { 'class': 'vpn-section-note' }, [
+			  _('Router checks') + ' · WAN ' + auto.path.wan + ' · DNS ' + auto.path.dns +
+			  ' · VPN ' + auto.path.vpn + ' · HTTPS ' + auto.path.application_https
+			]) : E('div', { 'class': 'vpn-muted' }, _('No recent router DNS and HTTPS checks.')),
 			E('div', { 'class': 'vpn-settings-grid' }, [
 				E('label', { 'class': 'vpn-check-row' }, [
 					E('input', {

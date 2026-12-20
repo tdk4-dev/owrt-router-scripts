@@ -37,3 +37,24 @@ candidate through the existing guarded native or adopted path. A failed
 post-switch proxy probe invokes the same apply path for the prior
 profile. S2 telemetry, signed split-rule integration and fleet management
 remain separate.
+
+## Optional router-originated checks
+
+After provisioning both health origins, an operator can opt into additional
+diagnostics by placing one public positive-control hostname followed by a
+newline in `/etc/premier-router/vpn-health-target.dns`. Use a name that
+returns a routable A record and is not filtered by local policy. The primary
+health URL must also support a TLS-verified HEAD with HTTP 200 on both
+the WAN and the VPN. The diagnostics are disabled by default.
+
+After a successful SOCKS5h payload check, S1 queries the local IPv4 resolver
+and runs two bounded HEAD requests in parallel using local resolution. The
+first bypasses the explicit proxy and the second uses SOCKS5. The status
+field `auto.path` reports `wan`, `dns`, `vpn` and `application_https`. A DNS
+failure suppresses the two local-resolution checks and periodic switching
+for that tick. Only the original VPN probe controls failover strikes. WAN
+and application failures describe reachability of the configured HTTPS
+origin. They cannot establish a general WAN outage. Router-originated probes
+cannot establish LAN interception or a particular client's DNS settings.
+Results expire after 110 seconds, a profile change or reboot. The sample
+stays local. Remove the optional file to disable and hide it immediately.

@@ -89,6 +89,45 @@ backup_healthy=true
 (cmd_auto_tick)
 [ ! -e "$TMP_ROOT/confirmations" ]
 
+# The proxy is healthy. A local NXDOMAIN must be visible, never a strike
+# or a reason for a scheduled switch. Keep requests on the test fixture.
+printf '%s\n' control.example > "$AUTO_HEALTH_POLICY.dns"
+nslookup() {
+  case "$answer" in
+    nx) echo 'server returned NXDOMAIN'; return 1 ;;
+    sink) printf 'Name: control.example\nAddress: 0.0.0.0\n' ;;
+    valid) printf 'Name: control.example\nAddress: 192.0.2.1\n' ;;
+  esac
+}
+path_https() {
+  case "$1" in
+    '') [ "$wan_ok" = true ] ;;
+    socks5://127.0.0.1:11808) [ "$app_ok" = true ] ;;
+    *) return 1 ;;
+  esac
+}
+for answer in nx sink; do
+  (cmd_auto_tick)
+  auto_json | grep -q '"wan":"unknown","dns":"unavailable","vpn":"operational","application_https":"unknown"'
+  read_auto_state primary
+  [ "$fail_count" = 0 ] && [ ! -e "$TMP_ROOT/switches" ]
+done
+answer=valid wan_ok=true app_ok=false
+(cmd_auto_tick)
+auto_json | grep -q '"wan":"operational","dns":"operational","vpn":"operational","application_https":"unavailable"'
+wan_ok=false app_ok=true
+(cmd_auto_tick)
+auto_json | grep -q '"wan":"unavailable","dns":"operational","vpn":"operational","application_https":"operational"'
+echo backup > "$SELECTED_FILE"
+auto_json | grep -q '"path":null'
+echo primary > "$SELECTED_FILE"
+echo '1 primary operational operational operational operational' > "$RUNTIME_DIR/path-state"
+auto_json | grep -q '"path":null'
+printf 'invalid-option\n' > "$AUTO_HEALTH_POLICY.dns"
+auto_json | grep -q '"path":null'
+rm -f "$AUTO_HEALTH_POLICY.dns"
+printf '%s\n' 'Local DNS, WAN, remote SOCKS and local-resolution HTTPS are separate. No DNS-only switch.'
+
 # A transient failure clears hysteresis in the same scheduled invocation.
 primary_healthy=false
 recovers_on_confirmation=true
