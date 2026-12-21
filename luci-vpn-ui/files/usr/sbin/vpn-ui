@@ -3909,6 +3909,69 @@ load_auto_config() {
   fi
 }
 
+# Optional S1 diagnostics. The local resolver and the proxy's remote
+# resolver are independent. Never turn a local lookup into a VPN strike.
+dns_control_ready() {
+  local name
+  [ -f "$AUTO_HEALTH_POLICY.dns" ] && [ ! -L "$AUTO_HEALTH_POLICY.dns" ] || return 1
+  IFS= read -r name < "$AUTO_HEALTH_POLICY.dns" || return 1
+  [ "${#name}" -le 253 ] &&
+    printf '%s\n' "$name" | LC_ALL=C grep -Eq '^([a-zA-Z0-9][a-zA-Z0-9-]{0,62}\.)+[a-zA-Z]{2,63}$'
+}
+
+dns_control_lookup() {
+  local name result
+  IFS= read -r name < "$AUTO_HEALTH_POLICY.dns" || return 1
+  result="$(nslookup -type=A -retry=1 -timeout=2 "$name." 127.0.0.1 2>/dev/null)" || return 1
+  printf '%s\n' "$result" | awk '
+    /NXDOMAIN|REFUSED|SERVFAIL/ {bad=1}
+    /^Name:/ {answer=1}
+    answer && /^Address: / && $2 ~ /^[1-9][0-9]*\.[0-9]+\.[0-9]+\.[0-9]+$/ && $2 !~ /^127\./ {ok=1}
+    END {exit bad || !ok}'
+}
+
+path_https() (
+  local code
+  read_health_target "$AUTO_HEALTH_POLICY" || exit 1
+  code="$(curl -q -4 -sS --head --proto '=https' --noproxy '' --proxy "$1" \
+    --connect-timeout 2 --max-time 3 -o /dev/null -w '%{http_code}' "$HEALTH_URL" 2>/dev/null)" &&
+    [ "$code" = 200 ]
+)
+
+store_path_health() {
+  local tmp="$RUNTIME_WORK/path-state"
+  printf '%s %s %s %s %s %s\n' "$(date +%s)" "$1" "$2" "$3" "$4" "$5" > "$tmp" &&
+    mv "$tmp" "$RUNTIME_DIR/path-state"
+}
+
+sample_client_path() {
+  local wan=unknown dns=unavailable app=unknown direct
+  dns_control_ready || return 0
+  if dns_control_lookup; then
+    dns=operational
+    path_https '' &
+    direct=$!
+    if path_https socks5://127.0.0.1:11808; then app=operational; else app=unavailable; fi
+    if wait "$direct"; then wan=operational; else wan=unavailable; fi
+  fi
+  store_path_health "$1" "$wan" "$dns" operational "$app" || return 1
+  [ "$dns" = operational ]
+}
+
+path_health_json() {
+  local stamp id wan dns vpn app extra now value
+  [ -f "$RUNTIME_DIR/path-state" ] && [ ! -L "$RUNTIME_DIR/path-state" ] || return 1
+  IFS=' ' read -r stamp id wan dns vpn app extra < "$RUNTIME_DIR/path-state" || return 1
+  [ -z "$extra" ] && [ "$id" = "$(cat "$SELECTED_FILE" 2>/dev/null)" ] || return 1
+  printf '%s\n' "$stamp" | grep -Eq '^[0-9]{1,11}$' || return 1
+  now="$(date +%s)"
+  [ "$stamp" -le "$now" ] && [ "$stamp" -gt "$((now - 110))" ] || return 1
+  for value in "$wan" "$dns" "$vpn" "$app"; do
+    case "$value" in operational|unavailable|unknown) ;; *) return 1;; esac
+  done
+  printf '{"wan":"%s","dns":"%s","vpn":"%s","application_https":"%s"}' "$wan" "$dns" "$vpn" "$app"
+}
+
 auto_json() {
   local first id health_ready=false
   load_auto_config
@@ -3925,7 +3988,10 @@ auto_json() {
       json_string "$id"
     done < "$AUTO_POOL_FILE"
   fi
-  printf ']}'
+  printf '],"path":'
+  if [ "$health_ready" = true ] && { [ "$AUTO_FAILOVER" = 1 ] || [ "$AUTO_PERIODIC" = 1 ]; } &&
+     dns_control_ready && path_health_json; then :; else printf 'null'; fi
+  printf '}'
 }
 
 tailscale_json() {
@@ -4890,16 +4956,23 @@ cmd_auto_tick() {
   country="$(auto_profile_country "$selected")" || return 0
   init_state
   if ! auto_probe_ready; then
+    if dns_control_ready; then
+      store_path_health "$selected" unknown unknown unknown unknown || :
+    fi
     write_auto_state "$selected" 0
     return $?
   fi
   last="$(auto_last_switch)" || last=0
   if active_profile_health 4; then
     write_auto_state "$selected" 0 || return 1
+    sample_client_path "$selected" || return 0
     [ "$AUTO_PERIODIC" = 1 ] || return 0
     [ "$(date +%s)" -ge "$((last + AUTO_PERIODIC_HOURS * 3600))" ] || return 0
     first_only=true
   else
+    if dns_control_ready; then
+      store_path_health "$selected" unknown unknown unavailable unknown || :
+    fi
     [ "$AUTO_FAILOVER" = 1 ] || return 0
     read_auto_state "$selected"
     if [ "$fail_count" -lt "$AUTO_FAILURE_LIMIT" ]; then

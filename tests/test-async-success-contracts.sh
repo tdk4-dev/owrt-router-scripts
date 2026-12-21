@@ -52,7 +52,10 @@ sed -n '/^probe_profile_https()/,/^)/p' "$HELPER" | grep -Fq -- '--noproxy'
 
 # Automatic-switch settings are committed and re-read; scheduled switching propagates apply failure.
 extract_function cmd_auto_config "$HELPER" | grep -Fq 'automatic-switch configuration postcondition failed'
-extract_function cmd_auto_tick "$HELPER" | grep -Fq 'render_and_apply "$best_id" "$DOMAINS_FILE" "$IPS_FILE" "0" || return 1'
-extract_function cmd_auto_tick "$HELPER" | grep -Fq 'apply_adopted_rules "$DOMAINS_FILE" "$IPS_FILE" "$best_id" || return 1'
+extract_function cmd_auto_tick "$HELPER" | grep -Fxq '  auto_switch "$selected" "$best_id"'
+extract_function auto_switch "$HELPER" | grep -Fq 'render_and_apply "$to" "$DOMAINS_FILE" "$IPS_FILE" 0 || return 1'
+extract_function auto_switch "$HELPER" | grep -Fq 'render_and_apply "$from" "$DOMAINS_FILE" "$IPS_FILE" 0 || return 1'
+extract_function auto_switch "$HELPER" | grep -Fq 'apply_adopted_rules "$DOMAINS_FILE" "$IPS_FILE" "$to" || return 1'
+extract_function auto_switch "$HELPER" | grep -Fq 'apply_adopted_rules "$DOMAINS_FILE" "$IPS_FILE" "$from" || return 1'
 
 printf '%s\n' 'Adjacent asynchronous-success source contracts passed for Update, Tailscale, subscriptions, reachability, and automatic switching'
