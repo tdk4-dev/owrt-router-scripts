@@ -385,6 +385,31 @@ stage. If candidate bytes have already left controlled build storage or reached
 a router, assign the next RC version; never create a same-version hotfix byte
 set.
 
+### Bound each qualification run
+
+- Start with one operator-visible outcome, a stop condition and the smallest
+  check that could disprove success. Use one executor by default. Keep
+  independent work separate and give each shared change a single writer.
+- Check the target branch and existing PR ancestry first. Review only the
+  missing delta. A matching title or a green check does not establish
+  inclusion. Reuse applicable evidence under the same inputs and record what
+  changed before repeating a run.
+- After two attempts with the same failure, stop repeating that path. Change
+  the hypothesis or report the specific blocker. Continue unrelated authorized
+  work. Use bounded scripts with an end time and a compact exception summary
+  for observation windows.
+- End with the observable result, what is still blocked and a link to the
+  evidence. Update the existing record. Avoid duplicate reports, galleries and
+  copies of logs. Keep all applicable safety, release and rollback
+  requirements.
+- For diagnosis separate the router's own result from a client behind its LAN.
+  Label the tested path and whether it used real traffic, a fixture or a VM. A
+  reachability probe alone cannot establish client DNS or failover.
+- Keep the active management path and its upstream dependencies intact. Never
+  use the router carrying the operator session for fault injection. A spare or
+  isolated VM may exercise failure. Preserve the independent recovery
+  requirement for remote changes.
+
 Cost and coordination rules:
 
 - A package/image rebuild is not a substitute for UI or runtime acceptance.
