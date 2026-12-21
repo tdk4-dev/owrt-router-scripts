@@ -21,7 +21,18 @@ case "$*" in
         printf '%s\n' "$batch" | grep -Fq 'hook forward priority -300' || exit 1
         printf '%s\n' "$batch" | grep -Fq 'meta nfproto ipv6 iifname { "br-lan", "tailscale0" } counter drop' || exit 1
         [ "${VPN_UI_TEST_IPV6_GUARD_FAIL:-0}" != 1 ] || exit 1
+        case "$batch" in *'protected_input_mark'*)
+          for text in 'priority -302' 'premier-reserved-bit-conflict' 'premier-interception-lost' 'meta mark & 0x7fffffff'; do
+            printf '%s\n' "$batch" | grep -Fq "$text" || exit 1
+          done
+          : > "$VPN_UI_TEST_KERNEL_STATE/reserved-bit" ;;
+        esac
         : > "$VPN_UI_TEST_KERNEL_STATE/ipv6-guard"; exit 0 ;;
+      *'add chain inet xray_transparent protected_present'*)
+        [ "${VPN_UI_TEST_PROOF_FAIL:-0}" != 1 ] || exit 1
+        printf '%s\n' "$batch" | grep -Fq 'priority -301' || exit 1
+        printf '%s\n' "$batch" | grep -Fq 'meta mark | 0x80000000' || exit 1
+        : > "$VPN_UI_TEST_KERNEL_STATE/present"; exit 0 ;;
       *'add table inet premier_xray_restart'*)
         printf '%s\n' "$batch" | grep -Fq 'hook forward priority -300' || exit 1
         printf '%s\n' "$batch" | grep -Fq 'meta nfproto ipv4 iifname { "br-lan", "tailscale0" } counter drop' || exit 1
@@ -62,7 +73,16 @@ case "$*" in
     : > "$VPN_UI_TEST_KERNEL_STATE/miss-guard" ;;
   'add rule inet xray_transparent tproxy_prerouting '*udp*'tproxy ip to :12345'*)
     : > "$VPN_UI_TEST_KERNEL_STATE/interception" ;;
+  'list chain inet premier_ipv6_guard protected_input_mark')
+    [ -f "$VPN_UI_TEST_KERNEL_STATE/reserved-bit" ] &&
+      printf '%s\n' 'drop comment "premier-reserved-bit-conflict"' ;;
+  'list chain inet xray_transparent protected_present')
+    [ -f "$VPN_UI_TEST_KERNEL_STATE/present" ] &&
+      printf '%s\n' 'comment "premier-interception-present"' ;;
   'list chain inet premier_ipv6_guard protected_forward')
+    if [ -f "$VPN_UI_TEST_KERNEL_STATE/reserved-bit" ]; then
+      printf '%s\n' 'drop comment "premier-interception-lost"' 'comment "premier-clear-bit"'
+    fi
     [ -f "$VPN_UI_TEST_KERNEL_STATE/ipv6-guard" ] &&
       printf '%s\n' 'meta nfproto ipv6 counter drop comment "premier-ipv6-fail-closed"' ;;
   'list table inet premier_ipv6_guard') [ -f "$VPN_UI_TEST_KERNEL_STATE/ipv6-guard" ] ;;
@@ -72,7 +92,7 @@ case "$*" in
     if [ "${VPN_UI_TEST_GUARDED_RESTART:-0}" = 1 ] && [ ! -f "$VPN_UI_TEST_KERNEL_STATE/guard" ]; then
       : > "$VPN_UI_TEST_KERNEL_STATE/unguarded"
     fi
-    rm -f "$table" "$VPN_UI_TEST_KERNEL_STATE/members" "$VPN_UI_TEST_KERNEL_STATE/merge" \
+    rm -f "$table" "$VPN_UI_TEST_KERNEL_STATE/present" "$VPN_UI_TEST_KERNEL_STATE/members" "$VPN_UI_TEST_KERNEL_STATE/merge" \
       "$VPN_UI_TEST_KERNEL_STATE/miss-guard" "$VPN_UI_TEST_KERNEL_STATE/interception" ;;
   'add table inet xray_transparent') : > "$table" ;;
   *)
@@ -184,6 +204,33 @@ export VPN_UI_TEST_SYNC_FAIL
 ! running
 [ ! -e "$TMP_ROOT/state/table" ]
 unset VPN_UI_TEST_SYNC_FAIL
+
+# Opting into the packet mark requires both halves of the guard.
+[ ! -e "$TMP_ROOT/state/reserved-bit" ]
+mkdir -p "$TMP_ROOT/etc/premier-router"
+flag="$TMP_ROOT/etc/premier-router/vpn-forward-bit"
+echo 0x00000001 > "$flag"
+if start; then exit 1; fi
+echo 0x80000000 > "$flag"
+export VPN_UI_TEST_PROOF_FAIL=1
+if start; then exit 1; fi
+[ -f "$TMP_ROOT/state/reserved-bit" ]
+[ ! -f "$TMP_ROOT/state/table" ]
+unset VPN_UI_TEST_PROOF_FAIL
+start
+running
+[ -f "$TMP_ROOT/state/present" ]
+rm "$TMP_ROOT/state/present"
+if running; then exit 1; fi
+restart
+rm "$flag"
+running
+nft delete table inet xray_transparent
+if running; then exit 1; fi
+[ -f "$TMP_ROOT/state/reserved-bit" ]
+restart
+running
+[ -f "$TMP_ROOT/state/present" ]
 
 grep -Fq 'The packaged transparent-proxy service is missing or unsafe.' \
   "$ROOT_DIR/image-overlay/www/cgi-bin/firstboot-setup"
