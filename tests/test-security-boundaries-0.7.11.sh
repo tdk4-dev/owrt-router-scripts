@@ -68,9 +68,11 @@ grep -Fq 'profile changes are disabled in adopted-overlay mode' "$HELPER"
 sed -n '/^cmd_xray()/,/^}/p' "$HELPER" | grep -Fq 'require_managed_ownership'
 sed -n '/^cmd_device()/,/^}/p' "$HELPER" | grep -Fq 'require_managed_ownership'
 ! sed -n '/^cmd_check()/,/^}/p' "$HELPER" | grep -Fq 'init_state'
-sed -n '/^cmd_auto_tick()/,/^}/p' "$HELPER" | grep -Fq 'update_mutation_status || exit 0'
+sed -n '/^cmd_auto_tick()/,/^}/p' "$HELPER" | grep -Fq 'update_mutation_status && [ "$UPDATE_MUTATIONS_ALLOWED" = true ] || return 0'
 sed -n '/^cmd_auto_tick()/,/^}/p' "$HELPER" | grep -Fq 'require_adopted_ownership'
-sed -n '/^cmd_auto_tick()/,/^}/p' "$HELPER" | grep -Fq 'apply_adopted_rules'
+sed -n '/^cmd_auto_tick()/,/^}/p' "$HELPER" | grep -Fq 'auto_switch "$selected" "$best_id"'
+sed -n '/^auto_switch()/,/^}/p' "$HELPER" | grep -Fq 'apply_adopted_rules "$DOMAINS_FILE" "$IPS_FILE" "$to"'
+sed -n '/^auto_switch()/,/^}/p' "$HELPER" | grep -Fq 'apply_adopted_rules "$DOMAINS_FILE" "$IPS_FILE" "$from"'
 sed -n '/^case "${1:-status}" in/,/^[[:space:]]*status)/p' "$HELPER" |
   grep -Fq 'require_native_ownership'
 grep -Fq "'disabled': (isReadonlyView || mutationDisabled) ? true : null" "$VPN_VIEW"
@@ -133,12 +135,31 @@ grep -Fq 'another setup request is in progress' "$TMP_ROOT/concurrent-response"
   valid_config_id '0123456789abcdef'
   ! valid_config_id 'invalid profile'
   ! valid_config_id 'nested/file'
-  printf '%s\n' 'not a saved state' > "$AUTO_STATE"
-  read_auto_state
-  [ "$fail_count:$last_optimize" = '0:0' ]
-  write_auto_state 3 1234567890
-  read_auto_state
-  [ "$fail_count:$last_optimize" = '3:1234567890' ]
+  # Failover strikes are volatile and scoped to the current profile.
+  selected=0123456789abcdef
+  for bad in 'not a saved state' '3 1234567890' "$selected 4" "$selected 2 extra"; do
+    printf '%s\n' "$bad" > "$AUTO_STATE"
+    read_auto_state "$selected"
+    [ "$fail_count" = 0 ]
+  done
+  write_auto_state "$selected" 3
+  read_auto_state "$selected"
+  [ "$fail_count" = 3 ]
+  read_auto_state fedcba9876543210
+  [ "$fail_count" = 0 ]
+
+  # A status lookup failure or denied update must stop before any mutation.
+  load_auto_config() { AUTO_FAILOVER=1; AUTO_PERIODIC=0; }
+  load_health_policy() { return 0; }
+  adoption_state_load() { exit 97; }
+  init_state() { exit 98; }
+  auto_switch() { exit 99; }
+  update_mutation_status() { UPDATE_MUTATIONS_ALLOWED=true; return 1; }
+  cmd_auto_tick
+  update_mutation_status() { UPDATE_MUTATIONS_ALLOWED=false; return 0; }
+  cmd_auto_tick
+  read_auto_state "$selected"
+  [ "$fail_count" = 3 ]
 )
 
 printf 'Router UI 0.7.11 setup, runtime-state and read-only ACL security checks passed\n'
