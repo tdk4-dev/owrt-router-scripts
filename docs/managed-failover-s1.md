@@ -58,3 +58,39 @@ origin. They cannot establish a general WAN outage. Router-originated probes
 cannot establish LAN interception or a particular client's DNS settings.
 Results expire after 110 seconds, a profile change or reboot. The sample
 stays local. Remove the optional file to disable and hide it immediately.
+
+## Optional IPv4 guard against interception table loss
+
+The TProxy listener-miss rule resides inside the interception table. If
+that whole table disappears, so does the rule. In a disposable lab, this
+allowed IPv4 UDP to reach the WAN with the original LAN source address.
+
+An additional guard is available for isolated qualification. It requires
+an explicit reservation of packet mark bit 31. The opt-in file is
+`/etc/premier-router/vpn-forward-bit` with the single value
+`0x80000000`. Shipping packages do not set it. Enable only on a test
+network where these forward priorities and this bit are unused, forwarded
+traffic traverses the kernel hooks, and software and hardware flow
+offloading are disabled. Keep independent administrator access. Audit other
+firewall managers, policy routing, routing marks, kernel modules and
+traffic shaping before any trial.
+
+When enabled, forward hooks at priorities -302, -301 and -300 span two
+tables. For IPv4 TCP and UDP from br-lan or tailscale0, the first rejects
+a conflicting high bit. The second tags packets that reached the forward
+hook owned by the interception table. The third drops untagged traffic
+and strips the temporary bit on accepted traffic. Lower mark bits are
+preserved. Existing TProxy and device exceptions remain authoritative
+while the table is present. If the table disappears, forwarding stops
+for all covered packets, including bypassed clients. Router-local input
+and output remain outside this check. IPv6 keeps its separate rule.
+
+This tests loss of the complete interception table. It cannot detect every
+partial chain edit, loss of a route, or a full ruleset flush. It cannot
+protect traffic that skips these hooks. A conflicting mark causes a drop.
+The opt-in file must be present at boot for protection after restart. A
+live guard remains active after the file is removed until the existing
+explicit VPN Off action removes the independent table. That action permits
+direct forwarding. For lab rollback, isolate the test WAN first, then
+restore the clean snapshot. Keep physical rollout blocked until target
+hardware, boot ordering, upgrade and rollback are separately qualified.

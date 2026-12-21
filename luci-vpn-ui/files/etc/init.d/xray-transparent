@@ -14,6 +14,8 @@ ROUTE_TABLE="100"
 FIN0_IP="0.0.0.0"
 
 kernel_state_present() {
+	( . "${VPN_UI_ROOT_PREFIX:-}/usr/libexec/premier-router/transparent-routing.sh" &&
+		vpn_ui_forward_guard_ready ) || return 1
 	nft list table inet "$TABLE" >/dev/null 2>&1 &&
 		nft list set inet "$TABLE" bypass4 >/dev/null 2>&1 &&
 		nft list set inet "$TABLE" vpn_ui_device_bypass4 >/dev/null 2>&1 &&
